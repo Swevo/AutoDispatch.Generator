@@ -60,10 +60,162 @@ namespace AutoDispatch
 
     public readonly struct Unit { public static readonly Unit Value = default; }
 
+    /// <summary>A single failure reason for a <see cref=""Result""/> or <see cref=""Result{T}""/>.</summary>
+    public readonly struct Error
+    {
+        public Error(string message, string? code = null)
+        {
+            Message = message;
+            Code = code;
+        }
+
+        /// <summary>A human-readable description of the failure.</summary>
+        public string Message { get; }
+
+        /// <summary>An optional machine-readable failure code (e.g. for client-side branching).</summary>
+        public string? Code { get; }
+
+        public override string ToString() => Code is null ? Message : $""{Code}: {Message}"";
+    }
+
+    /// <summary>
+    /// A first-class success/failure outcome for a command/query with no return value, as an
+    /// alternative to throwing exceptions for expected/business failures. Return
+    /// <c>Task&lt;Result&gt;</c> from a handler to opt in: AutoDispatch automatically catches any
+    /// exception that escapes the handler (or any pipeline behavior/pre-processor around it,
+    /// including AutoDispatch's own automatic FluentValidation pre-processor) and converts it into
+    /// <see cref=""Fail(string, string?)""/> instead of letting it propagate, so callers only ever
+    /// need to check <see cref=""IsSuccess""/> -- no try/catch required at the call site. There is
+    /// no equivalent to this in MediatR.
+    /// </summary>
+    public readonly struct Result
+    {
+        private Result(bool isSuccess, System.Collections.Generic.IReadOnlyList<Error> errors)
+        {
+            IsSuccess = isSuccess;
+            Errors = errors;
+        }
+
+        /// <summary>Whether the operation succeeded.</summary>
+        public bool IsSuccess { get; }
+
+        /// <summary>Whether the operation failed.</summary>
+        public bool IsFailure => !IsSuccess;
+
+        /// <summary>The failure reasons. Empty when <see cref=""IsSuccess""/> is <c>true</c>.</summary>
+        public System.Collections.Generic.IReadOnlyList<Error> Errors { get; }
+
+        /// <summary>The first failure reason, if any.</summary>
+        public Error? FirstError => Errors.Count > 0 ? Errors[0] : (Error?)null;
+
+        /// <summary>A successful result.</summary>
+        public static readonly Result Success = new(true, System.Array.Empty<Error>());
+
+        /// <summary>A failed result with a single error.</summary>
+        public static Result Fail(string message, string? code = null) => new(false, new[] { new Error(message, code) });
+
+        /// <summary>A failed result with a single error.</summary>
+        public static Result Fail(Error error) => new(false, new[] { error });
+
+        /// <summary>A failed result with one or more errors.</summary>
+        public static Result Fail(System.Collections.Generic.IEnumerable<Error> errors) => new(false, System.Linq.Enumerable.ToArray(errors));
+    }
+
+    /// <summary>
+    /// A first-class success/failure outcome carrying a <typeparamref name=""T""/> value on
+    /// success, as an alternative to throwing exceptions for expected/business failures. Return
+    /// <c>Task&lt;Result&lt;T&gt;&gt;</c> from a handler to opt in: AutoDispatch automatically
+    /// catches any exception that escapes the handler (or any pipeline behavior/pre-processor
+    /// around it, including AutoDispatch's own automatic FluentValidation pre-processor) and
+    /// converts it into <see cref=""Fail(string, string?)""/> instead of letting it propagate, so
+    /// callers only ever need to check <see cref=""IsSuccess""/> -- no try/catch required at the
+    /// call site. There is no equivalent to this in MediatR.
+    /// </summary>
+    public readonly struct Result<T>
+    {
+        private Result(bool isSuccess, T? value, System.Collections.Generic.IReadOnlyList<Error> errors)
+        {
+            IsSuccess = isSuccess;
+            _value = value;
+            Errors = errors;
+        }
+
+        private readonly T? _value;
+
+        /// <summary>Whether the operation succeeded.</summary>
+        public bool IsSuccess { get; }
+
+        /// <summary>Whether the operation failed.</summary>
+        public bool IsFailure => !IsSuccess;
+
+        /// <summary>The failure reasons. Empty when <see cref=""IsSuccess""/> is <c>true</c>.</summary>
+        public System.Collections.Generic.IReadOnlyList<Error> Errors { get; }
+
+        /// <summary>The first failure reason, if any.</summary>
+        public Error? FirstError => Errors.Count > 0 ? Errors[0] : (Error?)null;
+
+        /// <summary>The success value. Throws <see cref=""System.InvalidOperationException""/> if <see cref=""IsFailure""/> is <c>true</c> -- check <see cref=""IsSuccess""/> first.</summary>
+        public T Value => IsSuccess ? _value! : throw new System.InvalidOperationException(""Cannot access Value on a failed Result<T>. Check IsSuccess first."");
+
+        /// <summary>A successful result carrying <paramref name=""value""/>.</summary>
+        public static Result<T> Success(T value) => new(true, value, System.Array.Empty<Error>());
+
+        /// <summary>A failed result with a single error.</summary>
+        public static Result<T> Fail(string message, string? code = null) => new(false, default, new[] { new Error(message, code) });
+
+        /// <summary>A failed result with a single error.</summary>
+        public static Result<T> Fail(Error error) => new(false, default, new[] { error });
+
+        /// <summary>A failed result with one or more errors.</summary>
+        public static Result<T> Fail(System.Collections.Generic.IEnumerable<Error> errors) => new(false, default, System.Linq.Enumerable.ToArray(errors));
+
+        /// <summary>Implicitly wraps a value as a successful result.</summary>
+        public static implicit operator Result<T>(T value) => Success(value);
+    }
+
     [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
     public sealed class BehaviorAttribute : Attribute
     {
         public int Order { get; set; } = 0;
+    }
+
+    /// <summary>
+    /// Marks a class as a notification handler. Unlike <see cref=""HandlerAttribute""/>, many
+    /// <see cref=""NotificationHandlerAttribute""/> classes may handle the same notification type —
+    /// AutoDispatch fans a single <c>PublishAsync</c> call out to every registered handler.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class NotificationHandlerAttribute : Attribute
+    {
+        /// <summary>The DI lifetime for this handler. Defaults to Scoped.</summary>
+        public HandlerLifetime Lifetime { get; set; } = HandlerLifetime.Scoped;
+    }
+
+    /// <summary>
+    /// Apply to a notification type (not the handler) to fan a <c>PublishAsync</c> call out to
+    /// every registered handler concurrently via <c>Task.WhenAll</c>, instead of the default
+    /// sequential <c>await</c>-one-at-a-time order. Only use this when handlers for the
+    /// notification are independent of one another and safe to run concurrently — unlike the
+    /// sequential default, a handler throwing does not stop the others from running, and multiple
+    /// handlers may throw (surfaced as an <see cref=""System.AggregateException""/>).
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+    public sealed class ParallelPublishAttribute : Attribute
+    {
+    }
+
+    /// <summary>
+    /// Marks a class as a streaming query handler. Declare a public
+    /// <c>IAsyncEnumerable&lt;TResult&gt; HandleAsync(TQuery query, CancellationToken ct = default)</c>
+    /// method — AutoDispatch generates a matching <c>StreamAsync</c> method on <c>IDispatcher</c>
+    /// that returns the handler's async stream directly, with no buffering. Like <c>[Handler]</c>,
+    /// exactly one handler is allowed per query type.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class StreamHandlerAttribute : Attribute
+    {
+        /// <summary>The DI lifetime for this handler. Defaults to Scoped.</summary>
+        public HandlerLifetime Lifetime { get; set; } = HandlerLifetime.Scoped;
     }
 
     public interface IPipelineBehavior<TCommand, TResult>
@@ -72,6 +224,220 @@ namespace AutoDispatch
             TCommand command,
             System.Func<System.Threading.Tasks.Task<TResult>> next,
             System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Marks a class as a pipeline behavior for streaming queries. Declare a public, open
+    /// generic class with exactly two type parameters implementing
+    /// <see cref=""IStreamPipelineBehavior{TQuery, TResult}""/> — AutoDispatch closes it over
+    /// every streaming query's <c>&lt;TQuery, TResult&gt;</c> pair and wraps the generated
+    /// <c>StreamAsync</c> method with it, in <see cref=""Order""/> order (ascending, outermost
+    /// first; ties broken by declaration order).
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class StreamBehaviorAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface IStreamPipelineBehavior<TQuery, TResult>
+    {
+        System.Collections.Generic.IAsyncEnumerable<TResult> HandleAsync(
+            TQuery query,
+            System.Func<System.Collections.Generic.IAsyncEnumerable<TResult>> next,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// The outcome of an <see cref=""IExceptionHandler{TCommand, TResult, TException}""/> call.
+    /// Return <see cref=""Handled""/> to short-circuit dispatch with a fallback response, or
+    /// <see cref=""Unhandled""/> to let the exception continue propagating (e.g. to the next
+    /// applicable exception handler, or to the caller if none handle it).
+    /// </summary>
+    public readonly struct ExceptionHandlerResult<TResult>
+    {
+        private ExceptionHandlerResult(bool handled, TResult? response)
+        {
+            IsHandled = handled;
+            Response = response;
+        }
+
+        /// <summary>Whether this handler produced a fallback response.</summary>
+        public bool IsHandled { get; }
+
+        /// <summary>The fallback response, when <see cref=""IsHandled""/> is <c>true</c>.</summary>
+        public TResult? Response { get; }
+
+        /// <summary>The exception is handled; <paramref name=""response""/> is returned to the caller instead of propagating.</summary>
+        public static ExceptionHandlerResult<TResult> Handled(TResult response) => new(true, response);
+
+        /// <summary>The exception is not handled by this handler; it continues propagating.</summary>
+        public static ExceptionHandlerResult<TResult> Unhandled() => new(false, default!);
+    }
+
+    /// <summary>
+    /// Marks a class as an exception handler for command/query dispatch. Declare a public, open
+    /// generic class with exactly two type parameters (<c>TCommand</c>, <c>TResult</c>)
+    /// implementing <see cref=""IExceptionHandler{TCommand, TResult, TException}""/> for one
+    /// concrete, fixed exception type — AutoDispatch closes the class over every async command's
+    /// <c>&lt;TCommand, TResult&gt;</c> pair and wraps its generated dispatch method in a
+    /// try/catch for that exception type. Multiple handlers may target the same or related
+    /// exception types; catch clauses are generated most-derived-exception-type first (so a
+    /// handler for a base type never shadows one for a subtype), then by <see cref=""Order""/>
+    /// (ascending), then by declaration order. Matches MediatR's
+    /// <c>IRequestExceptionHandler&lt;TRequest, TResponse, TException&gt;</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class ExceptionHandlerAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface IExceptionHandler<TCommand, TResult, TException> where TException : System.Exception
+    {
+        System.Threading.Tasks.Task<ExceptionHandlerResult<TResult>> HandleAsync(
+            TCommand command,
+            TException exception,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Helper used by generated <c>[ParallelPublish]</c> notification dispatch. Invokes a handler
+    /// call eagerly and converts a *synchronous* throw (before any <see cref=""System.Threading.Tasks.Task""/>
+    /// is returned) into a faulted task, so <see cref=""System.Threading.Tasks.Task.WhenAll(System.Threading.Tasks.Task[])""/>
+    /// still waits for every other handler to run instead of the exception escaping immediately.
+    /// </summary>
+    public static class PublishTaskHelpers
+    {
+        public static System.Threading.Tasks.Task SafeInvoke(System.Func<System.Threading.Tasks.Task> invoke)
+        {
+            try
+            {
+                return invoke();
+            }
+            catch (System.Exception ex)
+            {
+                return System.Threading.Tasks.Task.FromException(ex);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Marks a class as an exception *action* — a side-effect-only observer (e.g. logging,
+    /// metrics) for a fixed, concrete exception type thrown by a command/query handler or pipeline
+    /// behavior. Unlike <see cref=""IExceptionHandler{TCommand, TResult, TException}""/>, an
+    /// exception action cannot supply a fallback response or suppress the exception — every
+    /// registered action for a matching exception type always runs, and the exception always
+    /// continues to any <see cref=""IExceptionHandler{TCommand, TResult, TException}""/> and then
+    /// (if unhandled) back to the caller. Declare a public, open generic class with exactly one
+    /// type parameter (<c>TCommand</c>) implementing <see cref=""IExceptionAction{TCommand, TException}""/>.
+    /// Matches MediatR's <c>IRequestExceptionAction&lt;TRequest, TException&gt;</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class ExceptionActionAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface IExceptionAction<TCommand, TException> where TException : System.Exception
+    {
+        System.Threading.Tasks.Task ExecuteAsync(
+            TCommand command,
+            TException exception,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Marks a class as a request pre-processor — runs immediately before a command/query handler
+    /// is invoked, regardless of any registered <c>[Behavior]</c>s. Useful for validation, logging,
+    /// or auditing that should happen unconditionally right before the handler executes. Declare a
+    /// public, open generic class with exactly one type parameter (<c>TCommand</c>) implementing
+    /// <see cref=""IPreProcessor{TCommand}""/>. Matches MediatR's <c>IRequestPreProcessor&lt;TRequest&gt;</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class PreProcessorAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface IPreProcessor<TCommand>
+    {
+        System.Threading.Tasks.Task ProcessAsync(
+            TCommand command,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Marks a class as a request post-processor — runs immediately after a command/query handler
+    /// returns successfully (before control returns to any registered <c>[Behavior]</c>s), and is
+    /// given the handler's response. Useful for logging, auditing, or response enrichment that
+    /// should happen unconditionally right after the handler executes. Declare a public, open
+    /// generic class with exactly two type parameters (<c>TCommand</c>, <c>TResult</c>)
+    /// implementing <see cref=""IPostProcessor{TCommand, TResult}""/>. Matches MediatR's
+    /// <c>IRequestPostProcessor&lt;TRequest, TResponse&gt;</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class PostProcessorAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface IPostProcessor<TCommand, TResult>
+    {
+        System.Threading.Tasks.Task ProcessAsync(
+            TCommand command,
+            TResult response,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Marks a class as a notification pipeline behavior — wraps an entire <c>PublishAsync</c>
+    /// call for a notification type (the whole fan-out to every registered handler, sequential or
+    /// <c>[ParallelPublish]</c>), not any single handler. Useful for logging, metrics, or
+    /// short-circuiting a publish before any handler runs. Declare a public, open generic class
+    /// with exactly one type parameter (<c>TNotification</c>) implementing
+    /// <see cref=""INotificationPipelineBehavior{TNotification}""/>. AutoDispatch has no MediatR
+    /// equivalent to model this after — MediatR does not support wrapping <c>Publish</c> with
+    /// pipeline behaviors.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class NotificationBehaviorAttribute : Attribute
+    {
+        public int Order { get; set; } = 0;
+    }
+
+    public interface INotificationPipelineBehavior<TNotification>
+    {
+        System.Threading.Tasks.Task HandleAsync(
+            TNotification notification,
+            System.Func<System.Threading.Tasks.Task> next,
+            System.Threading.CancellationToken ct = default);
+    }
+
+    /// <summary>
+    /// Maps a command or query type directly to an ASP.NET Core minimal API route. When at least
+    /// one class/record carries this attribute and the compilation references
+    /// <c>Microsoft.AspNetCore.Routing</c>, AutoDispatch generates a
+    /// <c>MapAutoDispatchEndpoints(this IEndpointRouteBuilder app)</c> extension method that wires
+    /// every attributed request straight to the generated <c>IDispatcher</c> — no hand-written
+    /// minimal API lambda required. GET/HEAD/DELETE requests bind the request type via
+    /// <c>[AsParameters]</c> (route/query values, no body expected); POST/PUT/PATCH bind it from
+    /// the request body (<c>[FromBody]</c>), matching ASP.NET Core minimal API conventions.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, AllowMultiple = true, Inherited = false)]
+    public sealed class EndpointAttribute : Attribute
+    {
+        public EndpointAttribute(string method, string route)
+        {
+            Method = method;
+            Route = route;
+        }
+
+        /// <summary>The HTTP method, e.g. <c>""GET""</c>, <c>""POST""</c>, <c>""PUT""</c>, <c>""PATCH""</c>, <c>""DELETE""</c>.</summary>
+        public string Method { get; }
+
+        /// <summary>The route pattern, e.g. <c>""/orders/{id}""</c>.</summary>
+        public string Route { get; }
     }
 }
 ";
@@ -124,6 +490,214 @@ namespace AutoDispatch
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor AD007 = new(
+        id: "AD007",
+        title: "Notification handler has no dispatch method",
+        messageFormat: "[NotificationHandler] on '{0}' has no `HandleAsync(TNotification, CancellationToken)` method. No publish dispatch will be generated for this handler.",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD008 = new(
+        id: "AD008",
+        title: "Notification HandleAsync missing CancellationToken",
+        messageFormat: "`HandleAsync` on '{0}' for notification '{1}' is missing a `CancellationToken` parameter. Consider adding `CancellationToken ct = default` as the second parameter.",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD009 = new(
+        id: "AD009",
+        title: "Stream handler has no dispatch method",
+        messageFormat: "[StreamHandler] on '{0}' has no `HandleAsync(TQuery, CancellationToken)` method returning `IAsyncEnumerable<TResult>`. No streaming dispatch will be generated.",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD010 = new(
+        id: "AD010",
+        title: "Duplicate stream handler for query",
+        messageFormat: "Duplicate stream handler for query '{0}': both '{1}' and '{2}' define a `HandleAsync` stream method for this query type. Remove one handler or rename the method.",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD011 = new(
+        id: "AD011",
+        title: "Stream HandleAsync missing CancellationToken",
+        messageFormat: "`HandleAsync` on '{0}' for query '{1}' is missing a `CancellationToken` parameter. Consider adding `CancellationToken ct = default` as the second parameter.",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD012 = new(
+        id: "AD012",
+        title: "Stream behavior must be an open generic class",
+        messageFormat: "[StreamBehavior] on '{0}' must be a public, non-abstract class with exactly two type parameters so AutoDispatch can close it as `<TQuery, TResult>`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD013 = new(
+        id: "AD013",
+        title: "Stream behavior must implement IStreamPipelineBehavior",
+        messageFormat: "[StreamBehavior] on '{0}' must implement `AutoDispatch.IStreamPipelineBehavior<TQuery, TResult>` using its declared type parameters",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD014 = new(
+        id: "AD014",
+        title: "Stream behavior has an invalid HandleAsync signature",
+        messageFormat: "[StreamBehavior] on '{0}' must declare `public IAsyncEnumerable<TResult> HandleAsync(TQuery query, Func<IAsyncEnumerable<TResult>> next, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD015 = new(
+        id: "AD015",
+        title: "Exception handler must be an open generic class",
+        messageFormat: "[ExceptionHandler] on '{0}' must be a public, non-abstract class with exactly two type parameters so AutoDispatch can close it as `<TCommand, TResult>`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD016 = new(
+        id: "AD016",
+        title: "Exception handler must implement IExceptionHandler for a fixed exception type",
+        messageFormat: "[ExceptionHandler] on '{0}' must implement `AutoDispatch.IExceptionHandler<TCommand, TResult, TException>` using its declared `TCommand`/`TResult` type parameters and one concrete, fixed exception type",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD017 = new(
+        id: "AD017",
+        title: "Exception handler has an invalid HandleAsync signature",
+        messageFormat: "[ExceptionHandler] on '{0}' must declare `public Task<ExceptionHandlerResult<TResult>> HandleAsync(TCommand command, TException exception, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD018 = new(
+        id: "AD018",
+        title: "Exception action must be an open generic class",
+        messageFormat: "[ExceptionAction] on '{0}' must be a public, non-abstract class with exactly one type parameter so AutoDispatch can close it as `<TCommand>`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD019 = new(
+        id: "AD019",
+        title: "Exception action must implement IExceptionAction for a fixed exception type",
+        messageFormat: "[ExceptionAction] on '{0}' must implement `AutoDispatch.IExceptionAction<TCommand, TException>` using its declared `TCommand` type parameter and one concrete, fixed exception type",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD020 = new(
+        id: "AD020",
+        title: "Exception action has an invalid ExecuteAsync signature",
+        messageFormat: "[ExceptionAction] on '{0}' must declare `public Task ExecuteAsync(TCommand command, TException exception, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD021 = new(
+        id: "AD021",
+        title: "Pre-processor must be an open generic class",
+        messageFormat: "[PreProcessor] on '{0}' must be a public, non-abstract class with exactly one type parameter so AutoDispatch can close it as `<TCommand>`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD022 = new(
+        id: "AD022",
+        title: "Pre-processor must implement IPreProcessor",
+        messageFormat: "[PreProcessor] on '{0}' must implement `AutoDispatch.IPreProcessor<TCommand>` using its declared type parameter",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD023 = new(
+        id: "AD023",
+        title: "Pre-processor has an invalid ProcessAsync signature",
+        messageFormat: "[PreProcessor] on '{0}' must declare `public Task ProcessAsync(TCommand command, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD024 = new(
+        id: "AD024",
+        title: "Post-processor must be an open generic class",
+        messageFormat: "[PostProcessor] on '{0}' must be a public, non-abstract class with exactly two type parameters so AutoDispatch can close it as `<TCommand, TResult>`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD025 = new(
+        id: "AD025",
+        title: "Post-processor must implement IPostProcessor",
+        messageFormat: "[PostProcessor] on '{0}' must implement `AutoDispatch.IPostProcessor<TCommand, TResult>` using its declared type parameters",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD026 = new(
+        id: "AD026",
+        title: "Post-processor has an invalid ProcessAsync signature",
+        messageFormat: "[PostProcessor] on '{0}' must declare `public Task ProcessAsync(TCommand command, TResult response, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD027 = new(
+        id: "AD027",
+        title: "Constrained behavior/processor never matches any registered command",
+        messageFormat: "'{0}' constrains its type parameter to {1}, but no registered command, query, or handler in this compilation satisfies that constraint — it will never run",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD028 = new(
+        id: "AD028",
+        title: "Invalid notification behavior declaration",
+        messageFormat: "[NotificationBehavior] on '{0}' must be a public, non-abstract, open generic class with exactly one type parameter",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD029 = new(
+        id: "AD029",
+        title: "Notification behavior does not implement INotificationPipelineBehavior<TNotification>",
+        messageFormat: "[NotificationBehavior] on '{0}' must implement INotificationPipelineBehavior<TNotification> using its own type parameter",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD030 = new(
+        id: "AD030",
+        title: "Notification behavior has an invalid HandleAsync signature",
+        messageFormat: "[NotificationBehavior] on '{0}' must declare `public Task HandleAsync(TNotification notification, Func<Task> next, CancellationToken ct = default)`",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD031 = new(
+        id: "AD031",
+        title: "Duplicate minimal API endpoint route",
+        messageFormat: "'{0} {1}' is mapped by more than one [Endpoint] declaration; each HTTP method + route combination must be unique",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor AD032 = new(
+        id: "AD032",
+        title: "[Endpoint] on a type with no matching command/query dispatch method",
+        messageFormat: "'{0}' is decorated with [Endpoint], but no [Handler]/[CommandHandler]/[QueryHandler] method dispatches it — the endpoint will not be generated",
+        category: "AutoDispatch",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     private static readonly SymbolDisplayFormat FullyQualifiedFormat =
         SymbolDisplayFormat.FullyQualifiedFormat
             .WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
@@ -147,14 +721,209 @@ namespace AutoDispatch
             .Select(static (b, _) => b!)
             .Collect();
 
-        var allInputs = handlers.Combine(behaviors);
+        var streamBehaviors = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.StreamBehaviorAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformStreamBehavior(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var notificationHandlers = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.NotificationHandlerAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformNotificationHandler(ctx, ct))
+            .Where(static info => info is not null)
+            .Select(static (info, _) => info!)
+            .Collect();
+
+        var notificationBehaviors = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.NotificationBehaviorAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformNotificationBehavior(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var notifications = notificationHandlers.Combine(notificationBehaviors);
+
+        var streamHandlers = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.StreamHandlerAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformStreamHandler(ctx, ct))
+            .Where(static info => info is not null)
+            .Select(static (info, _) => info!)
+            .Collect();
+
+        var exceptionHandlers = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.ExceptionHandlerAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformExceptionHandler(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var exceptionActions = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.ExceptionActionAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformExceptionAction(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var exceptionMiddleware = exceptionHandlers.Combine(exceptionActions);
+
+        var preProcessors = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.PreProcessorAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformPreProcessor(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var postProcessors = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.PostProcessorAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, ct) => TransformPostProcessor(ctx, ct))
+            .Where(static b => b is not null)
+            .Select(static (b, _) => b!)
+            .Collect();
+
+        var processors = preProcessors.Combine(postProcessors);
+
+        // FluentValidation integration: unlike every other provider above, this one is not gated
+        // behind an AutoDispatch attribute — it looks for ordinary FluentValidation validator
+        // classes (concrete types implementing FluentValidation.IValidator<T>) anywhere in the
+        // compilation, with no attribute or base-class requirement from AutoDispatch's side. The
+        // syntactic predicate (a public, non-abstract class with a base list) is intentionally
+        // cheap so this costs nothing extra for compilations that don't reference FluentValidation
+        // at all — TransformValidator bails out on the first GetTypeByMetadataName lookup in that
+        // case, before doing any interface-matching work.
+        var validators = context.SyntaxProvider
+            .CreateSyntaxProvider(
+                predicate: static (node, _) => node is ClassDeclarationSyntax
+                {
+                    BaseList: not null
+                } classDeclaration &&
+                !classDeclaration.Modifiers.Any(static m => m.ValueText == "abstract"),
+                transform: static (ctx, ct) => TransformValidator(ctx, ct))
+            .Where(static v => v is not null)
+            .Select(static (v, _) => v!)
+            .Collect();
+
+        // Minimal API endpoint generation: [Endpoint] is applied directly to a command/query
+        // type (not a handler), so this uses ForAttributeWithMetadataName like every other
+        // AutoDispatch-attribute-gated provider — cheap and a total no-op when [Endpoint] is
+        // never used anywhere in the compilation.
+        var endpoints = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "AutoDispatch.EndpointAttribute",
+                predicate: static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax or StructDeclarationSyntax,
+                transform: static (ctx, ct) => TransformEndpoint(ctx, ct))
+            .SelectMany(static (arr, _) => arr)
+            .Collect();
+
+        var allInputs = handlers.Combine(behaviors).Combine(notifications).Combine(streamHandlers).Combine(streamBehaviors).Combine(exceptionMiddleware).Combine(processors).Combine(validators).Combine(endpoints).Combine(context.CompilationProvider);
 
         context.RegisterSourceOutput(allInputs, static (ctx, tuple) =>
         {
-            var (handlersTuple, behaviorList) = tuple;
+            var (((((((((handlersTuple, behaviorList), notificationsTuple), streamList), streamBehaviorList), exceptionMiddlewareTuple), processorsTuple), validatorList), endpointList), compilation) = tuple;
             var ((h1, h2), h3) = handlersTuple;
-            Generate(ctx, h1.AddRange(h2).AddRange(h3), behaviorList);
+            var (notificationList, notificationBehaviorList) = notificationsTuple;
+            var (exceptionHandlerList, exceptionActionList) = exceptionMiddlewareTuple;
+            var (preProcessorList, postProcessorList) = processorsTuple;
+            Generate(ctx, h1.AddRange(h2).AddRange(h3), behaviorList, notificationList, notificationBehaviorList, streamList, streamBehaviorList, exceptionHandlerList, exceptionActionList, preProcessorList, postProcessorList, validatorList, endpointList, compilation);
         });
+    }
+
+    private static ValidatorInfo? TransformValidator(GeneratorSyntaxContext context, CancellationToken cancellationToken)
+    {
+        var validatorInterface = context.SemanticModel.Compilation.GetTypeByMetadataName("FluentValidation.IValidator`1");
+        if (validatorInterface is null)
+        {
+            // FluentValidation isn't referenced by this compilation at all — bail out before any
+            // further (and comparatively more expensive) symbol/interface inspection.
+            return null;
+        }
+
+        if (context.Node is not ClassDeclarationSyntax classDeclaration)
+        {
+            return null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (context.SemanticModel.GetDeclaredSymbol(classDeclaration, cancellationToken) is not INamedTypeSymbol typeSymbol ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public)
+        {
+            return null;
+        }
+
+        foreach (var iface in typeSymbol.AllInterfaces)
+        {
+            if (iface.TypeArguments.Length == 1 &&
+                SymbolEqualityComparer.Default.Equals(iface.OriginalDefinition, validatorInterface))
+            {
+                return new ValidatorInfo
+                {
+                    ValidatorTypeFqn = ToFullyQualified(typeSymbol),
+                    RequestTypeFqn = ToFullyQualified(iface.TypeArguments[0]),
+                    Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None
+                };
+            }
+        }
+
+        return null;
+    }
+
+    private static ImmutableArray<EndpointInfo> TransformEndpoint(GeneratorAttributeSyntaxContext context, CancellationToken cancellationToken)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return ImmutableArray<EndpointInfo>.Empty;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var requestTypeFqn = ToFullyQualified(typeSymbol);
+        var requestDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        var builder = ImmutableArray.CreateBuilder<EndpointInfo>();
+        foreach (var attribute in context.Attributes)
+        {
+            if (attribute.AttributeClass?.ToDisplayString() != "AutoDispatch.EndpointAttribute" ||
+                attribute.ConstructorArguments.Length != 2)
+            {
+                continue;
+            }
+
+            var method = attribute.ConstructorArguments[0].Value as string;
+            var route = attribute.ConstructorArguments[1].Value as string;
+            if (string.IsNullOrWhiteSpace(method) || string.IsNullOrWhiteSpace(route))
+            {
+                continue;
+            }
+
+            builder.Add(new EndpointInfo
+            {
+                RequestTypeFqn = requestTypeFqn,
+                RequestDisplayName = requestDisplayName,
+                HttpMethod = method!.Trim().ToUpperInvariant(),
+                Route = route!,
+                Location = location
+            });
+        }
+
+        return builder.ToImmutable();
     }
 
     private static IncrementalValuesProvider<HandlerInfo> MakeHandlerProvider(
@@ -209,6 +978,147 @@ namespace AutoDispatch
         }
 
         return info;
+    }
+
+    private static NotificationHandlerInfo? TransformNotificationHandler(GeneratorAttributeSyntaxContext context, CancellationToken cancellationToken)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var info = new NotificationHandlerInfo
+        {
+            HandlerTypeFqn = ToFullyQualified(typeSymbol),
+            HandlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None,
+            LifetimeMethod = ReadLifetimeMethod(context.Attributes)
+        };
+
+        var cancellationTokenType = context.SemanticModel.Compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+
+        foreach (var member in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (member.MethodKind != MethodKind.Ordinary ||
+                member.IsStatic ||
+                member.DeclaredAccessibility != Accessibility.Public)
+            {
+                continue;
+            }
+
+            TryAddNotificationMethod(info, member, cancellationTokenType);
+        }
+
+        return info;
+    }
+
+    private static void TryAddNotificationMethod(
+        NotificationHandlerInfo handler,
+        IMethodSymbol method,
+        INamedTypeSymbol? cancellationTokenType)
+    {
+        if (method.Parameters.Length is < 1 or > 2)
+        {
+            return;
+        }
+
+        // Notification handlers return Task only — they publish, they don't produce a result.
+        if (method.ReturnType.ToDisplayString() != "System.Threading.Tasks.Task")
+        {
+            return;
+        }
+
+        if (method.Parameters.Length == 2 &&
+            (cancellationTokenType is null ||
+             !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, cancellationTokenType)))
+        {
+            return;
+        }
+
+        handler.Methods.Add(new NotificationMethodInfo
+        {
+            NotificationTypeFqn = ToFullyQualified(method.Parameters[0].Type),
+            NotificationDisplayName = method.Parameters[0].Type.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            HandlerTypeFqn = handler.HandlerTypeFqn,
+            HandlerDisplayName = handler.HandlerDisplayName,
+            HasCancellationTokenParameter = method.Parameters.Length == 2,
+            ParallelPublish = method.Parameters[0].Type.GetAttributes().Any(static a =>
+                a.AttributeClass?.ToDisplayString() == "AutoDispatch.ParallelPublishAttribute"),
+            Location = method.Locations.FirstOrDefault() ?? handler.Location,
+            DocCommentXml = GetDocCommentXml(method)
+        });
+    }
+
+    private static StreamHandlerInfo? TransformStreamHandler(GeneratorAttributeSyntaxContext context, CancellationToken cancellationToken)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var info = new StreamHandlerInfo
+        {
+            HandlerTypeFqn = ToFullyQualified(typeSymbol),
+            HandlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None,
+            LifetimeMethod = ReadLifetimeMethod(context.Attributes)
+        };
+
+        var cancellationTokenType = context.SemanticModel.Compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+
+        foreach (var member in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (member.MethodKind != MethodKind.Ordinary ||
+                member.IsStatic ||
+                member.DeclaredAccessibility != Accessibility.Public)
+            {
+                continue;
+            }
+
+            TryAddStreamMethod(info, member, cancellationTokenType);
+        }
+
+        return info;
+    }
+
+    private static void TryAddStreamMethod(
+        StreamHandlerInfo handler,
+        IMethodSymbol method,
+        INamedTypeSymbol? cancellationTokenType)
+    {
+        if (method.Parameters.Length is < 1 or > 2)
+        {
+            return;
+        }
+
+        var resultTypeFqn = GetAsyncEnumerableResultTypeFqn(method.ReturnType);
+        if (resultTypeFqn is null)
+        {
+            return;
+        }
+
+        if (method.Parameters.Length == 2 &&
+            (cancellationTokenType is null ||
+             !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, cancellationTokenType)))
+        {
+            return;
+        }
+
+        handler.Methods.Add(new StreamMethodInfo
+        {
+            QueryTypeFqn = ToFullyQualified(method.Parameters[0].Type),
+            QueryDisplayName = method.Parameters[0].Type.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
+            HandlerTypeFqn = handler.HandlerTypeFqn,
+            HandlerDisplayName = handler.HandlerDisplayName,
+            ResultTypeFqn = resultTypeFqn,
+            HasCancellationTokenParameter = method.Parameters.Length == 2,
+            Location = method.Locations.FirstOrDefault() ?? handler.Location,
+            DocCommentXml = GetDocCommentXml(method)
+        });
     }
 
     private static void TryAddSyncMethod(HandlerInfo handler, IMethodSymbol method)
@@ -283,6 +1193,42 @@ namespace AutoDispatch
     }
 
     /// <summary>
+    /// Extracts the plain-text content of a &lt;summary&gt; element from a raw doc-comment XML
+    /// fragment (as returned by <see cref="GetDocCommentXml"/>), collapsed to a single line, for
+    /// use in generated <c>.WithSummary(...)</c> calls. Returns <see langword="null"/> if there is
+    /// no doc comment, no &lt;summary&gt;, or the XML fails to parse.
+    /// </summary>
+    private static string? ExtractSummaryText(string? docCommentXml)
+    {
+        if (string.IsNullOrWhiteSpace(docCommentXml))
+        {
+            return null;
+        }
+
+        System.Xml.Linq.XElement member;
+        try
+        {
+            member = System.Xml.Linq.XElement.Parse(docCommentXml);
+        }
+        catch (System.Xml.XmlException)
+        {
+            return null;
+        }
+
+        var summary = member.Element("summary");
+        if (summary is null)
+        {
+            return null;
+        }
+
+        var text = string.Join(" ", summary.Value.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(static line => line.Trim())
+            .Where(static line => line.Length > 0));
+
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    /// <summary>
     /// Converts a symbol's raw `GetDocumentationCommentXml()` output (a single
     /// &lt;member&gt;...&lt;/member&gt; fragment) into indented `///` doc-comment lines
     /// suitable for emission above a generated member.
@@ -322,7 +1268,21 @@ namespace AutoDispatch
         }
     }
 
-    private static void Generate(SourceProductionContext context, ImmutableArray<HandlerInfo> handlers, ImmutableArray<BehaviorCandidate> behaviorCandidates)
+    private static void Generate(
+        SourceProductionContext context,
+        ImmutableArray<HandlerInfo> handlers,
+        ImmutableArray<BehaviorCandidate> behaviorCandidates,
+        ImmutableArray<NotificationHandlerInfo> notificationHandlers,
+        ImmutableArray<NotificationBehaviorCandidate> notificationBehaviorCandidates,
+        ImmutableArray<StreamHandlerInfo> streamHandlers,
+        ImmutableArray<StreamBehaviorCandidate> streamBehaviorCandidates,
+        ImmutableArray<ExceptionHandlerCandidate> exceptionHandlerCandidates,
+        ImmutableArray<ExceptionActionCandidate> exceptionActionCandidates,
+        ImmutableArray<PreProcessorCandidate> preProcessorCandidates,
+        ImmutableArray<PostProcessorCandidate> postProcessorCandidates,
+        ImmutableArray<ValidatorInfo> validators,
+        ImmutableArray<EndpointInfo> endpoints,
+        Compilation compilation)
     {
         var behaviors = new List<BehaviorInfo>();
         var seenBehaviorTypes = new HashSet<string>(StringComparer.Ordinal);
@@ -341,98 +1301,875 @@ namespace AutoDispatch
             behaviors.Add(candidate.Behavior);
         }
 
-        if (handlers.IsDefaultOrEmpty)
+        var notificationBehaviors = new List<NotificationBehaviorInfo>();
+        var seenNotificationBehaviorTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in notificationBehaviorCandidates)
         {
-            return;
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.NotificationBehavior is null || !seenNotificationBehaviorTypes.Add(candidate.NotificationBehavior.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            notificationBehaviors.Add(candidate.NotificationBehavior);
+        }
+
+        var exceptionHandlers = new List<ExceptionHandlerInfo>();
+        var seenExceptionHandlerTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in exceptionHandlerCandidates)
+        {
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.ExceptionHandler is null || !seenExceptionHandlerTypes.Add(candidate.ExceptionHandler.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            exceptionHandlers.Add(candidate.ExceptionHandler);
+        }
+
+        var exceptionActions = new List<ExceptionActionInfo>();
+        var seenExceptionActionTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in exceptionActionCandidates)
+        {
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.ExceptionAction is null || !seenExceptionActionTypes.Add(candidate.ExceptionAction.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            exceptionActions.Add(candidate.ExceptionAction);
+        }
+
+        var preProcessors = new List<PreProcessorInfo>();
+        var seenPreProcessorTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in preProcessorCandidates)
+        {
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.PreProcessor is null || !seenPreProcessorTypes.Add(candidate.PreProcessor.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            preProcessors.Add(candidate.PreProcessor);
+        }
+
+        var postProcessors = new List<PostProcessorInfo>();
+        var seenPostProcessorTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in postProcessorCandidates)
+        {
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.PostProcessor is null || !seenPostProcessorTypes.Add(candidate.PostProcessor.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            postProcessors.Add(candidate.PostProcessor);
+        }
+
+        // De-duplicate validators (a class could theoretically be discovered twice via partial
+        // declarations) and only wire up the automatic validation pre-processor when
+        // FluentValidation is actually referenced — this entire block is a no-op, and generates
+        // no additional source at all, for any project that doesn't reference it.
+        var seenValidatorTypes = new HashSet<string>(StringComparer.Ordinal);
+        var dedupedValidators = validators
+            .Where(v => seenValidatorTypes.Add(v.ValidatorTypeFqn))
+            .OrderBy(static v => v.ValidatorTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+        var hasFluentValidation = compilation.GetTypeByMetadataName("FluentValidation.IValidator`1") is not null;
+
+        if (hasFluentValidation)
+        {
+            // Runs before every other pre-processor (Order = int.MinValue) so validation always
+            // happens first. It is registered as an open generic — `IEnumerable<IValidator<TCommand>>`
+            // resolves to zero validators (a harmless no-op) for any command that has none.
+            preProcessors.Add(new PreProcessorInfo
+            {
+                UnboundTypeFqn = "global::AutoDispatch.Generated.AutoDispatchValidationPreProcessor<>",
+                Order = int.MinValue,
+                SortFilePath = string.Empty,
+                SortSpanStart = 0,
+                Location = Location.None
+            });
+        }
+
+        var streamBehaviors = new List<StreamBehaviorInfo>();
+        var seenStreamBehaviorTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in streamBehaviorCandidates)
+        {
+            foreach (var diagnostic in candidate.Diagnostics)
+            {
+                context.ReportDiagnostic(diagnostic);
+            }
+
+            if (candidate.Behavior is null || !seenStreamBehaviorTypes.Add(candidate.Behavior.UnboundTypeFqn))
+            {
+                continue;
+            }
+
+            streamBehaviors.Add(candidate.Behavior);
         }
 
         var registrations = new Dictionary<string, string>(StringComparer.Ordinal); // fqn → lifetime method
-        var methods = new List<DispatchMethodInfo>();
+        var dispatchMethods = Array.Empty<DispatchMethodInfo>();
 
-        foreach (var handler in handlers)
+        if (!handlers.IsDefaultOrEmpty)
         {
-            registrations[handler.HandlerTypeFqn] = handler.LifetimeMethod;
+            var methods = new List<DispatchMethodInfo>();
 
-            if (handler.Methods.Count == 0)
+            foreach (var handler in handlers)
             {
-                context.ReportDiagnostic(Diagnostic.Create(
-                    AD001,
-                    handler.Location,
-                    handler.HandlerDisplayName));
-                continue;
-            }
+                registrations[handler.HandlerTypeFqn] = handler.LifetimeMethod;
 
-            foreach (var method in handler.Methods)
-            {
-                methods.Add(method);
-
-                if (method.IsAsync && !method.HasCancellationTokenParameter)
+                if (handler.Methods.Count == 0)
                 {
                     context.ReportDiagnostic(Diagnostic.Create(
-                        AD003,
-                        method.Location,
-                        method.HandlerDisplayName,
-                        method.CommandDisplayName));
+                        AD001,
+                        handler.Location,
+                        handler.HandlerDisplayName));
+                    continue;
+                }
+
+                foreach (var method in handler.Methods)
+                {
+                    methods.Add(method);
+
+                    if (method.IsAsync && !method.HasCancellationTokenParameter)
+                    {
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            AD003,
+                            method.Location,
+                            method.HandlerDisplayName,
+                            method.CommandDisplayName));
+                    }
                 }
             }
+
+            var duplicateCommands = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var group in methods.GroupBy(static method => method.CommandTypeFqn, StringComparer.Ordinal))
+            {
+                if (group.Count() <= 1)
+                {
+                    continue;
+                }
+
+                duplicateCommands.Add(group.Key);
+                var ordered = group
+                    .OrderBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
+                    .ThenBy(static method => method.MethodName, StringComparer.Ordinal)
+                    .ToArray();
+
+                var first = ordered[0];
+                for (var i = 1; i < ordered.Length; i++)
+                {
+                    var duplicate = ordered[i];
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        AD002,
+                        duplicate.Location,
+                        duplicate.CommandDisplayName,
+                        first.HandlerDisplayName,
+                        duplicate.HandlerDisplayName));
+                }
+            }
+
+            dispatchMethods = methods
+                .Where(method => !duplicateCommands.Contains(method.CommandTypeFqn))
+                .OrderBy(static method => method.CommandTypeFqn, StringComparer.Ordinal)
+                .ThenBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
+                .ToArray();
         }
 
-        if (methods.Count == 0)
+        var notificationGroups = Array.Empty<NotificationGroup>();
+
+        if (!notificationHandlers.IsDefaultOrEmpty)
+        {
+            var notificationMethods = new List<NotificationMethodInfo>();
+
+            foreach (var handler in notificationHandlers)
+            {
+                registrations[handler.HandlerTypeFqn] = handler.LifetimeMethod;
+
+                if (handler.Methods.Count == 0)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        AD007,
+                        handler.Location,
+                        handler.HandlerDisplayName));
+                    continue;
+                }
+
+                foreach (var method in handler.Methods)
+                {
+                    notificationMethods.Add(method);
+
+                    if (!method.HasCancellationTokenParameter)
+                    {
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            AD008,
+                            method.Location,
+                            method.HandlerDisplayName,
+                            method.NotificationDisplayName));
+                    }
+                }
+            }
+
+            // Unlike commands, many handlers may legitimately subscribe to the same notification
+            // type — every one of them fires when PublishAsync is called, so there is no
+            // "duplicate handler" diagnostic here.
+            notificationGroups = notificationMethods
+                .GroupBy(static method => method.NotificationTypeFqn, StringComparer.Ordinal)
+                .Select(static group => new NotificationGroup(
+                    group.Key,
+                    group.OrderBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal).ToArray(),
+                    group.Any(static method => method.ParallelPublish)))
+                .OrderBy(static group => group.NotificationTypeFqn, StringComparer.Ordinal)
+                .ToArray();
+        }
+
+        var streamMethods = Array.Empty<StreamMethodInfo>();
+
+        if (!streamHandlers.IsDefaultOrEmpty)
+        {
+            var methods = new List<StreamMethodInfo>();
+
+            foreach (var handler in streamHandlers)
+            {
+                registrations[handler.HandlerTypeFqn] = handler.LifetimeMethod;
+
+                if (handler.Methods.Count == 0)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        AD009,
+                        handler.Location,
+                        handler.HandlerDisplayName));
+                    continue;
+                }
+
+                foreach (var method in handler.Methods)
+                {
+                    methods.Add(method);
+
+                    if (!method.HasCancellationTokenParameter)
+                    {
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            AD011,
+                            method.Location,
+                            method.HandlerDisplayName,
+                            method.QueryDisplayName));
+                    }
+                }
+            }
+
+            var duplicateQueries = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var group in methods.GroupBy(static method => method.QueryTypeFqn, StringComparer.Ordinal))
+            {
+                if (group.Count() <= 1)
+                {
+                    continue;
+                }
+
+                duplicateQueries.Add(group.Key);
+                var ordered = group
+                    .OrderBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
+                    .ToArray();
+
+                var first = ordered[0];
+                for (var i = 1; i < ordered.Length; i++)
+                {
+                    var duplicate = ordered[i];
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        AD010,
+                        duplicate.Location,
+                        duplicate.QueryDisplayName,
+                        first.HandlerDisplayName,
+                        duplicate.HandlerDisplayName));
+                }
+            }
+
+            streamMethods = methods
+                .Where(method => !duplicateQueries.Contains(method.QueryTypeFqn))
+                .OrderBy(static method => method.QueryTypeFqn, StringComparer.Ordinal)
+                .ThenBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
+                .ToArray();
+        }
+
+        ReportUnmatchedConstraints(context, compilation, behaviors, preProcessors, postProcessors, streamBehaviors, dispatchMethods, streamMethods);
+
+        if (dispatchMethods.Length == 0 && notificationGroups.Length == 0 && streamMethods.Length == 0)
         {
             return;
         }
 
-        var duplicateCommands = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in methods.GroupBy(static method => method.CommandTypeFqn, StringComparer.Ordinal))
+        context.AddSource("AutoDispatch.Dispatcher.g.cs", GenerateDispatcherSource(dispatchMethods, behaviors, notificationGroups, notificationBehaviors, streamMethods, streamBehaviors, exceptionHandlers, exceptionActions, preProcessors, postProcessors, compilation));
+        context.AddSource("AutoDispatch.Registration.g.cs", GenerateRegistrationSource(registrations, behaviors, notificationBehaviors, streamBehaviors, exceptionHandlers, exceptionActions, preProcessors, postProcessors, dedupedValidators));
+        context.AddSource("AutoDispatch.PipelineDiagrams.g.cs", GeneratePipelineDiagramSource(dispatchMethods, behaviors, notificationGroups, notificationBehaviors, streamMethods, streamBehaviors, preProcessors, postProcessors, exceptionHandlers.Count > 0 || exceptionActions.Count > 0, compilation));
+
+        if (hasFluentValidation)
         {
-            if (group.Count() <= 1)
+            context.AddSource("AutoDispatch.Validation.g.cs", GenerateValidationSource());
+        }
+
+        GenerateEndpoints(context, endpoints, dispatchMethods, compilation);
+    }
+
+    /// <summary>
+    /// Generates <c>MapAutoDispatchEndpoints(this IEndpointRouteBuilder app)</c> from every
+    /// <c>[Endpoint]</c>-attributed command/query, but only when
+    /// <c>Microsoft.AspNetCore.Routing.IEndpointRouteBuilder</c> is actually referenced by the
+    /// compilation — projects that don't use ASP.NET Core minimal APIs (or don't use
+    /// <c>[Endpoint]</c> at all) pay nothing extra and get no additional generated source.
+    /// </summary>
+    private static void GenerateEndpoints(SourceProductionContext context, ImmutableArray<EndpointInfo> endpoints, IReadOnlyList<DispatchMethodInfo> dispatchMethods, Compilation compilation)
+    {
+        if (endpoints.IsDefaultOrEmpty)
+        {
+            return;
+        }
+
+        var hasAspNetCoreRouting = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Routing.IEndpointRouteBuilder") is not null;
+        if (!hasAspNetCoreRouting)
+        {
+            return;
+        }
+
+        var methodsByCommandType = dispatchMethods.ToDictionary(static m => m.CommandTypeFqn, StringComparer.Ordinal);
+        var seenRoutes = new Dictionary<string, EndpointInfo>(StringComparer.Ordinal);
+        var resolved = new List<(EndpointInfo Endpoint, DispatchMethodInfo Method)>();
+
+        foreach (var endpoint in endpoints)
+        {
+            var routeKey = endpoint.HttpMethod + " " + endpoint.Route;
+            if (seenRoutes.TryGetValue(routeKey, out _))
             {
+                context.ReportDiagnostic(Diagnostic.Create(AD031, endpoint.Location, endpoint.HttpMethod, endpoint.Route));
                 continue;
             }
 
-            duplicateCommands.Add(group.Key);
-            var ordered = group
-                .OrderBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
-                .ThenBy(static method => method.MethodName, StringComparer.Ordinal)
-                .ToArray();
+            seenRoutes[routeKey] = endpoint;
 
-            var first = ordered[0];
-            for (var i = 1; i < ordered.Length; i++)
+            if (!methodsByCommandType.TryGetValue(endpoint.RequestTypeFqn, out var method))
             {
-                var duplicate = ordered[i];
-                context.ReportDiagnostic(Diagnostic.Create(
-                    AD002,
-                    duplicate.Location,
-                    duplicate.CommandDisplayName,
-                    first.HandlerDisplayName,
-                    duplicate.HandlerDisplayName));
+                context.ReportDiagnostic(Diagnostic.Create(AD032, endpoint.Location, endpoint.RequestDisplayName));
+                continue;
             }
+
+            resolved.Add((endpoint, method));
         }
 
-        var dispatchMethods = methods
-            .Where(method => !duplicateCommands.Contains(method.CommandTypeFqn))
-            .OrderBy(static method => method.CommandTypeFqn, StringComparer.Ordinal)
-            .ThenBy(static method => method.HandlerTypeFqn, StringComparer.Ordinal)
-            .ToArray();
-
-        if (dispatchMethods.Length == 0)
+        if (resolved.Count == 0)
         {
             return;
         }
 
-        context.AddSource("AutoDispatch.Dispatcher.g.cs", GenerateDispatcherSource(dispatchMethods, behaviors));
-        context.AddSource("AutoDispatch.Registration.g.cs", GenerateRegistrationSource(registrations, behaviors));
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated by AutoDispatch.Generator/>");
+        sb.AppendLine("#nullable enable");
+        sb.AppendLine();
+        sb.AppendLine("namespace AutoDispatch");
+        sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>Maps every [Endpoint]-attributed command/query to an ASP.NET Core minimal API route.</summary>");
+        sb.AppendLine("    public static class AutoDispatchEndpoints");
+        sb.AppendLine("    {");
+        sb.AppendLine("        public static global::Microsoft.AspNetCore.Routing.IEndpointRouteBuilder MapAutoDispatchEndpoints(this global::Microsoft.AspNetCore.Routing.IEndpointRouteBuilder app)");
+        sb.AppendLine("        {");
+
+        foreach (var (endpoint, method) in resolved
+                     .OrderBy(static r => r.Endpoint.Route, StringComparer.Ordinal)
+                     .ThenBy(static r => r.Endpoint.HttpMethod, StringComparer.Ordinal))
+        {
+            var isBodyBound = endpoint.HttpMethod is "POST" or "PUT" or "PATCH";
+            var bindingAttribute = isBodyBound ? "[global::Microsoft.AspNetCore.Mvc.FromBody] " : "[global::Microsoft.AspNetCore.Http.AsParameters] ";
+            var mapMethod = endpoint.HttpMethod switch
+            {
+                "GET" => "MapGet",
+                "POST" => "MapPost",
+                "PUT" => "MapPut",
+                "PATCH" => "MapPatch",
+                "DELETE" => "MapDelete",
+                "HEAD" => "MapMethods",
+                _ => "MapMethods"
+            };
+
+            sb.Append("            app.").Append(mapMethod).Append("(\"").Append(endpoint.Route).Append("\", ");
+            if (mapMethod == "MapMethods")
+            {
+                sb.Append("new[] { \"").Append(endpoint.HttpMethod).Append("\" }, ");
+            }
+
+            sb.AppendLine("async (");
+            sb.Append("                ").Append(bindingAttribute).Append(endpoint.RequestTypeFqn).AppendLine(" request,");
+            sb.AppendLine("                global::AutoDispatch.IDispatcher dispatcher,");
+            sb.AppendLine("                global::System.Threading.CancellationToken ct) =>");
+            sb.AppendLine("            {");
+
+            string? successResponseTypeFqn;
+            if (method.IsAsync)
+            {
+                if (method.AsyncResultTypeFqn != null)
+                {
+                    sb.AppendLine("                var response = await dispatcher.SendAsync(request, ct).ConfigureAwait(false);");
+                    sb.AppendLine("                return global::Microsoft.AspNetCore.Http.Results.Ok(response);");
+                    successResponseTypeFqn = method.AsyncResultTypeFqn;
+                }
+                else
+                {
+                    sb.AppendLine("                await dispatcher.SendAsync(request, ct).ConfigureAwait(false);");
+                    sb.AppendLine("                return global::Microsoft.AspNetCore.Http.Results.NoContent();");
+                    successResponseTypeFqn = null;
+                }
+            }
+            else if (method.ReturnTypeFqn == "void")
+            {
+                sb.AppendLine("                dispatcher.Send(request);");
+                sb.AppendLine("                return global::Microsoft.AspNetCore.Http.Results.NoContent();");
+                successResponseTypeFqn = null;
+            }
+            else
+            {
+                sb.AppendLine("                var response = dispatcher.Send(request);");
+                sb.AppendLine("                return global::Microsoft.AspNetCore.Http.Results.Ok(response);");
+                successResponseTypeFqn = method.ReturnTypeFqn;
+            }
+
+            sb.AppendLine("            })");
+
+            var chainLines = new List<string>();
+
+            var operationName = GetShortTypeName(endpoint.RequestTypeFqn);
+            if (operationName.EndsWith("Command", StringComparison.Ordinal))
+            {
+                operationName = operationName.Substring(0, operationName.Length - "Command".Length);
+            }
+            else if (operationName.EndsWith("Query", StringComparison.Ordinal))
+            {
+                operationName = operationName.Substring(0, operationName.Length - "Query".Length);
+            }
+
+            chainLines.Add($".WithName(\"{operationName}\")");
+
+            var summary = ExtractSummaryText(method.DocCommentXml);
+            if (summary != null)
+            {
+                chainLines.Add($".WithSummary(\"{summary.Replace("\"", "\\\"")}\")");
+            }
+
+            var firstSegment = endpoint.Route.TrimStart('/').Split('/')[0];
+            if (firstSegment.Length > 0 && !firstSegment.StartsWith("{", StringComparison.Ordinal))
+            {
+                chainLines.Add($".WithTags(\"{firstSegment}\")");
+            }
+
+            chainLines.Add(successResponseTypeFqn != null
+                ? $".Produces<{successResponseTypeFqn}>(global::Microsoft.AspNetCore.Http.StatusCodes.Status200OK)"
+                : ".Produces(global::Microsoft.AspNetCore.Http.StatusCodes.Status204NoContent)");
+
+            for (var i = 0; i < chainLines.Count; i++)
+            {
+                sb.Append("                ").Append(chainLines[i]);
+                sb.AppendLine(i == chainLines.Count - 1 ? ";" : string.Empty);
+            }
+
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("            return app;");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+
+        context.AddSource("AutoDispatch.Endpoints.g.cs", sb.ToString());
     }
 
-    private static string GenerateDispatcherSource(IReadOnlyList<DispatchMethodInfo> methods, IReadOnlyList<BehaviorInfo> behaviors)
+    /// <summary>
+    /// The single open-generic pre-processor that powers automatic FluentValidation integration.
+    /// Registered (see <see cref="GenerateRegistrationSource"/>) and applied (see the synthetic
+    /// entry added to <c>preProcessors</c> in <see cref="Generate"/>) for every command whenever
+    /// FluentValidation is referenced by the consuming project — no attribute or opt-in required
+    /// on the command or validator itself. Resolves every <c>IValidator&lt;TCommand&gt;</c>
+    /// registered in DI for the command being dispatched (there may be zero, one, or several,
+    /// since FluentValidation supports composing multiple validators per type) and throws
+    /// <c>FluentValidation.ValidationException</c> on the first one that reports a failure.
+    /// </summary>
+    private static string GenerateValidationSource()
     {
-        var sortedBehaviors = behaviors
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated by AutoDispatch.Generator/>");
+        sb.AppendLine("#nullable enable");
+        sb.AppendLine("namespace AutoDispatch.Generated");
+        sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>");
+        sb.AppendLine("    /// Automatically applied to every command as a pre-processor because this project references");
+        sb.AppendLine("    /// FluentValidation. Runs every registered <c>FluentValidation.IValidator&lt;TCommand&gt;</c> for");
+        sb.AppendLine("    /// the command being dispatched before the handler executes, throwing");
+        sb.AppendLine("    /// <c>FluentValidation.ValidationException</c> on the first failure. Commands with no matching");
+        sb.AppendLine("    /// validator registered pay only a single empty-enumerable iteration.");
+        sb.AppendLine("    /// </summary>");
+        sb.AppendLine("    public sealed class AutoDispatchValidationPreProcessor<TCommand> : global::AutoDispatch.IPreProcessor<TCommand>");
+        sb.AppendLine("    {");
+        sb.AppendLine("        private readonly global::System.Collections.Generic.IEnumerable<global::FluentValidation.IValidator<TCommand>> _validators;");
+        sb.AppendLine();
+        sb.AppendLine("        public AutoDispatchValidationPreProcessor(global::System.Collections.Generic.IEnumerable<global::FluentValidation.IValidator<TCommand>> validators) => _validators = validators;");
+        sb.AppendLine();
+        sb.AppendLine("        public async global::System.Threading.Tasks.Task ProcessAsync(TCommand command, global::System.Threading.CancellationToken ct)");
+        sb.AppendLine("        {");
+        sb.AppendLine("            foreach (var validator in _validators)");
+        sb.AppendLine("            {");
+        sb.AppendLine("                var result = await validator.ValidateAsync(command, ct).ConfigureAwait(false);");
+        sb.AppendLine("                if (!result.IsValid)");
+        sb.AppendLine("                {");
+        sb.AppendLine("                    throw new global::FluentValidation.ValidationException(result.Errors);");
+        sb.AppendLine("                }");
+        sb.AppendLine("            }");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Renders a Mermaid flowchart for every generated dispatch pipeline (commands, queries, and
+    /// notifications) so consumers can paste the diagram straight into docs, ADRs, or
+    /// https://mermaid.live to see exactly what runs, and in what order, for a given
+    /// command/query/notification — without reading generated code. This is purely descriptive
+    /// output (a dictionary of strings); it has no runtime behavior of its own.
+    /// </summary>
+    private static string GeneratePipelineDiagramSource(
+        IReadOnlyList<DispatchMethodInfo> methods,
+        IReadOnlyList<BehaviorInfo> behaviors,
+        IReadOnlyList<NotificationGroup> notificationGroups,
+        IReadOnlyList<NotificationBehaviorInfo> notificationBehaviors,
+        IReadOnlyList<StreamMethodInfo> streamMethods,
+        IReadOnlyList<StreamBehaviorInfo> streamBehaviors,
+        IReadOnlyList<PreProcessorInfo> preProcessors,
+        IReadOnlyList<PostProcessorInfo> postProcessors,
+        bool hasExceptionMiddleware,
+        Compilation compilation)
+    {
+        var allBehaviors = behaviors
             .OrderBy(static b => b.Order)
             .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
             .ThenBy(static b => b.SortSpanStart)
             .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
             .ToArray();
-        var hasBehaviors = sortedBehaviors.Length > 0;
+
+        var allStreamBehaviors = streamBehaviors
+            .OrderBy(static b => b.Order)
+            .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static b => b.SortSpanStart)
+            .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var allNotificationBehaviors = notificationBehaviors
+            .OrderBy(static b => b.Order)
+            .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static b => b.SortSpanStart)
+            .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
+            .Select(static b => GetShortTypeName(b.UnboundTypeFqn))
+            .ToArray();
+
+        var allPreProcessors = preProcessors
+            .OrderBy(static p => p.Order)
+            .ThenBy(static p => p.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static p => p.SortSpanStart)
+            .ThenBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var allPostProcessors = postProcessors
+            .OrderBy(static p => p.Order)
+            .ThenBy(static p => p.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static p => p.SortSpanStart)
+            .ThenBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var entries = new List<(string Key, string Diagram)>();
+        var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        string MakeKey(string shortName)
+        {
+            var key = shortName;
+            var suffix = 2;
+            while (!usedKeys.Add(key))
+            {
+                key = shortName + "_" + suffix++;
+            }
+
+            return key;
+        }
+
+        foreach (var method in methods)
+        {
+            var stepBehaviors = allBehaviors
+                .Where(b => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, b.CommandConstraintTypeFqns))
+                .Select(static b => GetShortTypeName(b.UnboundTypeFqn))
+                .ToArray();
+            var stepPre = allPreProcessors
+                .Where(p => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, p.CommandConstraintTypeFqns))
+                .Select(static p => GetShortTypeName(p.UnboundTypeFqn))
+                .ToArray();
+            var stepPost = allPostProcessors
+                .Where(p => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, p.CommandConstraintTypeFqns))
+                .Select(static p => GetShortTypeName(p.UnboundTypeFqn))
+                .ToArray();
+
+            var diagram = BuildRequestPipelineDiagram(
+                GetShortTypeName(method.CommandTypeFqn),
+                GetShortTypeName(method.HandlerTypeFqn),
+                stepPre,
+                stepBehaviors,
+                stepPost,
+                hasExceptionMiddleware);
+
+            entries.Add((MakeKey(GetShortTypeName(method.CommandTypeFqn)), diagram));
+        }
+
+        foreach (var method in streamMethods)
+        {
+            var stepBehaviors = allStreamBehaviors
+                .Where(b => CommandSatisfiesConstraints(compilation, method.QueryTypeFqn, b.QueryConstraintTypeFqns))
+                .Select(static b => GetShortTypeName(b.UnboundTypeFqn))
+                .ToArray();
+
+            var diagram = BuildRequestPipelineDiagram(
+                GetShortTypeName(method.QueryTypeFqn),
+                GetShortTypeName(method.HandlerTypeFqn),
+                Array.Empty<string>(),
+                stepBehaviors,
+                Array.Empty<string>(),
+                hasExceptionMiddleware);
+
+            entries.Add((MakeKey(GetShortTypeName(method.QueryTypeFqn)), diagram));
+        }
+
+        foreach (var group in notificationGroups)
+        {
+            var handlerNames = group.Methods.Select(static m => GetShortTypeName(m.HandlerTypeFqn)).ToArray();
+            var diagram = BuildNotificationPipelineDiagram(
+                GetShortTypeName(group.NotificationTypeFqn),
+                allNotificationBehaviors,
+                handlerNames,
+                group.ParallelPublish);
+
+            entries.Add((MakeKey(GetShortTypeName(group.NotificationTypeFqn)), diagram));
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated by AutoDispatch.Generator/>");
+        sb.AppendLine("#nullable enable");
+        sb.AppendLine("namespace AutoDispatch");
+        sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>");
+        sb.AppendLine("    /// Mermaid flowchart source for every generated dispatch pipeline (commands, queries, and");
+        sb.AppendLine("    /// notifications), keyed by short type name. Paste any entry into https://mermaid.live or a");
+        sb.AppendLine("    /// Mermaid-aware Markdown viewer to see exactly what runs, and in what order, without");
+        sb.AppendLine("    /// reading generated code. Purely descriptive — no runtime behavior.");
+        sb.AppendLine("    /// </summary>");
+        sb.AppendLine("    public static class AutoDispatchPipelineDiagrams");
+        sb.AppendLine("    {");
+        sb.AppendLine("        public static global::System.Collections.Generic.IReadOnlyDictionary<string, string> ByRequestType { get; } = new global::System.Collections.Generic.Dictionary<string, string>");
+        sb.AppendLine("        {");
+
+        foreach (var (key, diagram) in entries)
+        {
+            sb.Append("            [\"");
+            sb.Append(key);
+            sb.AppendLine("\"] =");
+            sb.AppendLine("@\"" + diagram.Replace("\"", "\"\"") + "\",");
+        }
+
+        sb.AppendLine("        };");
+        sb.AppendLine();
+        sb.AppendLine("        /// <summary>All registered pipelines combined into a single Mermaid flowchart.</summary>");
+        sb.AppendLine("        public static string All { get; } =");
+        var combined = entries.Count == 0
+            ? "graph LR\n    NoPipelines[No AutoDispatch handlers found]"
+            : string.Join("\n\n", entries.Select(e => "%% " + e.Key + "\n" + e.Diagram));
+        sb.AppendLine("@\"" + combined.Replace("\"", "\"\"") + "\";");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+
+        return sb.ToString();
+    }
+
+    private static string BuildRequestPipelineDiagram(
+        string requestShortName,
+        string handlerShortName,
+        IReadOnlyList<string> preProcessorNames,
+        IReadOnlyList<string> behaviorNames,
+        IReadOnlyList<string> postProcessorNames,
+        bool hasExceptionMiddleware)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("graph LR");
+
+        var nodes = new List<string>();
+        var nodeId = 0;
+        string NextId() => "N" + nodeId++;
+
+        var callerId = NextId();
+        sb.Append("    ").Append(callerId).Append("[\"").Append(requestShortName).AppendLine("\"]");
+        var previous = callerId;
+
+        void Chain(string label)
+        {
+            var id = NextId();
+            sb.Append("    ").Append(id).Append("[\"").Append(label).AppendLine("\"]");
+            sb.Append("    ").Append(previous).Append(" --> ").AppendLine(id);
+            previous = id;
+        }
+
+        foreach (var pre in preProcessorNames)
+        {
+            Chain(pre + " (pre)");
+        }
+
+        foreach (var behavior in behaviorNames)
+        {
+            Chain(behavior);
+        }
+
+        var handlerId = NextId();
+        sb.Append("    ").Append(handlerId).Append("[\"").Append(handlerShortName).AppendLine("\"]");
+        sb.Append("    ").Append(previous).Append(" --> ").AppendLine(handlerId);
+        previous = handlerId;
+
+        foreach (var post in postProcessorNames)
+        {
+            Chain(post + " (post)");
+        }
+
+        if (hasExceptionMiddleware)
+        {
+            sb.Append("    ").Append(handlerId).AppendLine(" -.exception.-> Ex[\"Exception middleware\"]");
+        }
+
+        return sb.ToString().TrimEnd('\r', '\n');
+    }
+
+    private static string BuildNotificationPipelineDiagram(
+        string notificationShortName,
+        IReadOnlyList<string> notificationBehaviorNames,
+        IReadOnlyList<string> handlerShortNames,
+        bool parallelPublish)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("graph LR");
+
+        var nodeId = 0;
+        string NextId() => "N" + nodeId++;
+
+        var publisherId = NextId();
+        sb.Append("    ").Append(publisherId).Append("[\"").Append(notificationShortName).AppendLine("\"]");
+        var previous = publisherId;
+
+        foreach (var behavior in notificationBehaviorNames)
+        {
+            var id = NextId();
+            sb.Append("    ").Append(id).Append("[\"").Append(behavior).AppendLine("\"]");
+            sb.Append("    ").Append(previous).Append(" --> ").AppendLine(id);
+            previous = id;
+        }
+
+        foreach (var handler in handlerShortNames)
+        {
+            var id = NextId();
+            sb.Append("    ").Append(id).Append("[\"").Append(handler).AppendLine("\"]");
+            sb.Append("    ").Append(previous).Append(" --> ").AppendLine(id);
+        }
+
+        sb.Append("    %% ").Append(parallelPublish ? "handlers run concurrently (Task.WhenAll)" : "handlers run sequentially, in declaration order").AppendLine();
+
+        return sb.ToString().TrimEnd('\r', '\n');
+    }
+
+    private static string GenerateDispatcherSource(IReadOnlyList<DispatchMethodInfo> methods, IReadOnlyList<BehaviorInfo> behaviors, IReadOnlyList<NotificationGroup> notificationGroups, IReadOnlyList<NotificationBehaviorInfo> notificationBehaviors, IReadOnlyList<StreamMethodInfo> streamMethods, IReadOnlyList<StreamBehaviorInfo> streamBehaviors, IReadOnlyList<ExceptionHandlerInfo> exceptionHandlers, IReadOnlyList<ExceptionActionInfo> exceptionActions, IReadOnlyList<PreProcessorInfo> preProcessors, IReadOnlyList<PostProcessorInfo> postProcessors, Compilation compilation)
+    {
+        var allBehaviors = behaviors
+            .OrderBy(static b => b.Order)
+            .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static b => b.SortSpanStart)
+            .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var allNotificationBehaviors = notificationBehaviors
+            .OrderBy(static b => b.Order)
+            .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static b => b.SortSpanStart)
+            .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var allStreamBehaviors = streamBehaviors
+            .OrderBy(static b => b.Order)
+            .ThenBy(static b => b.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static b => b.SortSpanStart)
+            .ThenBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        // Catch clauses must go most-derived-exception-type first, or the C# compiler rejects a
+        // base-type catch that would make a later, more-specific catch unreachable. Handlers and
+        // actions are grouped by exact exception type (one catch per distinct type, even if
+        // several handlers/actions target it) so two entries for the same exception type never
+        // produce a duplicate catch. Within a catch, every action always runs first (side effects
+        // only, never suppress), then handlers run in order until one reports `IsHandled`.
+        var exceptionMiddlewareGroups = exceptionHandlers
+            .Select(static e => e.ExceptionTypeFqn)
+            .Concat(exceptionActions.Select(static a => a.ExceptionTypeFqn))
+            .Distinct(StringComparer.Ordinal)
+            .Select(exceptionTypeFqn => new
+            {
+                ExceptionTypeFqn = exceptionTypeFqn,
+                Depth = Math.Max(
+                    exceptionHandlers.Where(e => e.ExceptionTypeFqn == exceptionTypeFqn).Select(static e => e.ExceptionDepth).DefaultIfEmpty(0).Max(),
+                    exceptionActions.Where(a => a.ExceptionTypeFqn == exceptionTypeFqn).Select(static a => a.ExceptionDepth).DefaultIfEmpty(0).Max()),
+                Actions = exceptionActions
+                    .Where(a => a.ExceptionTypeFqn == exceptionTypeFqn)
+                    .OrderBy(static a => a.Order)
+                    .ThenBy(static a => a.SortFilePath, StringComparer.Ordinal)
+                    .ThenBy(static a => a.SortSpanStart)
+                    .ToArray(),
+                Handlers = exceptionHandlers
+                    .Where(e => e.ExceptionTypeFqn == exceptionTypeFqn)
+                    .OrderBy(static e => e.Order)
+                    .ThenBy(static e => e.SortFilePath, StringComparer.Ordinal)
+                    .ThenBy(static e => e.SortSpanStart)
+                    .ToArray()
+            })
+            .OrderByDescending(static g => g.Depth)
+            .ThenBy(static g => g.ExceptionTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+        var hasExceptionHandlers = exceptionMiddlewareGroups.Length > 0;
+
+        var allPreProcessors = preProcessors
+            .OrderBy(static p => p.Order)
+            .ThenBy(static p => p.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static p => p.SortSpanStart)
+            .ThenBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
+
+        var allPostProcessors = postProcessors
+            .OrderBy(static p => p.Order)
+            .ThenBy(static p => p.SortFilePath, StringComparer.Ordinal)
+            .ThenBy(static p => p.SortSpanStart)
+            .ThenBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal)
+            .ToArray();
 
         var sb = new StringBuilder();
         sb.AppendLine("// <auto-generated by AutoDispatch.Generator/>");
@@ -443,6 +2180,19 @@ namespace AutoDispatch
         sb.AppendLine();
         sb.AppendLine("namespace AutoDispatch");
         sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>");
+        sb.AppendLine("    /// OpenTelemetry-compatible <see cref=\"global::System.Diagnostics.ActivitySource\"/> used by");
+        sb.AppendLine("    /// <see cref=\"TracingDispatcher\"/> when tracing is enabled via");
+        sb.AppendLine("    /// <c>AddAutoDispatch(o =&gt; o.EnableTracing = true)</c>. Subscribe an OpenTelemetry SDK to it");
+        sb.AppendLine("    /// with <c>.AddSource(AutoDispatchTelemetry.ActivitySourceName)</c>.");
+        sb.AppendLine("    /// </summary>");
+        sb.AppendLine("    public static class AutoDispatchTelemetry");
+        sb.AppendLine("    {");
+        sb.AppendLine("        public const string ActivitySourceName = \"AutoDispatch\";");
+        sb.AppendLine();
+        sb.AppendLine("        public static readonly global::System.Diagnostics.ActivitySource ActivitySource = new global::System.Diagnostics.ActivitySource(ActivitySourceName);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
         sb.AppendLine("    public interface IDispatcher");
         sb.AppendLine("    {");
 
@@ -465,6 +2215,23 @@ namespace AutoDispatch
             sb.AppendLine(");");
         }
 
+        foreach (var group in notificationGroups)
+        {
+            sb.Append("        global::System.Threading.Tasks.Task PublishAsync(");
+            sb.Append(group.NotificationTypeFqn);
+            sb.AppendLine(" notification, global::System.Threading.CancellationToken ct = default);");
+        }
+
+        foreach (var method in streamMethods)
+        {
+            AppendDocComment(sb, method.DocCommentXml, "        ");
+            sb.Append("        global::System.Collections.Generic.IAsyncEnumerable<");
+            sb.Append(method.ResultTypeFqn);
+            sb.Append("> StreamAsync(");
+            sb.Append(method.QueryTypeFqn);
+            sb.AppendLine(" query, global::System.Threading.CancellationToken ct = default);");
+        }
+
         sb.AppendLine("    }");
         sb.AppendLine();
         sb.AppendLine("    internal sealed class Dispatcher : IDispatcher");
@@ -476,9 +2243,34 @@ namespace AutoDispatch
 
         foreach (var method in methods)
         {
-            if (!method.IsAsync || !hasBehaviors)
+            // Behaviors/pre/post-processors with a constrained TCommand type parameter (e.g.
+            // `where TCommand : IAudited`) only apply to commands that satisfy that constraint —
+            // filtered per command here so one command's pipeline never references a behavior
+            // that couldn't actually be constructed for its type.
+            var sortedBehaviors = allBehaviors
+                .Where(b => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, b.CommandConstraintTypeFqns))
+                .ToArray();
+            var hasBehaviors = sortedBehaviors.Length > 0;
+
+            var sortedPreProcessors = allPreProcessors
+                .Where(p => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, p.CommandConstraintTypeFqns))
+                .ToArray();
+            var hasPreProcessors = sortedPreProcessors.Length > 0;
+
+            var sortedPostProcessors = allPostProcessors
+                .Where(p => CommandSatisfiesConstraints(compilation, method.CommandTypeFqn, p.CommandConstraintTypeFqns))
+                .ToArray();
+            var hasPostProcessors = sortedPostProcessors.Length > 0;
+
+            // Result/Result<T>-returning async handlers automatically get unhandled exceptions
+            // (from the handler itself, any behavior/pre/post-processor, or the automatic
+            // FluentValidation pre-processor's ValidationException) converted into Result.Fail(...)
+            // instead of propagating -- no MediatR equivalent for this.
+            var isResultCapture = method.IsAsync && method.AsyncResultTypeFqn != null && IsResultReturnType(method.AsyncResultTypeFqn);
+
+            if (!method.IsAsync || (!hasBehaviors && !hasExceptionHandlers && !hasPreProcessors && !hasPostProcessors && !isResultCapture))
             {
-                // Simple expression-body form (sync or async with no behaviors)
+                // Simple expression-body form (sync, or async with no behaviors/exception handlers/processors)
                 AppendDocComment(sb, method.DocCommentXml, "        ");
                 sb.Append("        public ");
                 sb.Append(GetInterfaceReturnType(method));
@@ -508,7 +2300,7 @@ namespace AutoDispatch
             }
             else
             {
-                // Async with pipeline
+                // Async with pipeline, exception handlers, and/or pre/post-processors
                 var resultFqn = method.AsyncResultTypeFqn ?? "global::AutoDispatch.Unit";
                 var pipelineType = $"global::System.Func<global::System.Threading.Tasks.Task<{resultFqn}>>";
 
@@ -517,17 +2309,82 @@ namespace AutoDispatch
                 // Pipeline execution order, outermost-first, to make the generated chain easy to reason about.
                 var handlerShortName = GetShortTypeName(method.HandlerTypeFqn);
                 var pipelineOrder = string.Join(" -> ", sortedBehaviors.Select(static b => GetShortTypeName(b.UnboundTypeFqn)));
-                sb.AppendLine($"        // Pipeline: {pipelineOrder} -> {handlerShortName}.{method.MethodName} -> {pipelineOrder}");
-                sb.AppendLine($"        public {GetInterfaceReturnType(method)} {GetDispatchMethodName(method)}({method.CommandTypeFqn} command, global::System.Threading.CancellationToken ct = default)");
+                var innerStep = handlerShortName + "." + method.MethodName;
+                if (hasPreProcessors || hasPostProcessors)
+                {
+                    var preOrder = string.Join(", ", sortedPreProcessors.Select(static p => GetShortTypeName(p.UnboundTypeFqn)));
+                    var postOrder = string.Join(", ", sortedPostProcessors.Select(static p => GetShortTypeName(p.UnboundTypeFqn)));
+                    innerStep = $"[{preOrder}] -> {innerStep} -> [{postOrder}]";
+                }
+
+                sb.AppendLine($"        // Pipeline: {pipelineOrder} -> {innerStep} -> {pipelineOrder}");
+                if (hasExceptionHandlers)
+                {
+                    var exceptionOrder = string.Join(", ", exceptionMiddlewareGroups.Select(static g => GetShortTypeName(g.ExceptionTypeFqn)));
+                    sb.AppendLine($"        // Exception middleware (most-derived first): {exceptionOrder}");
+                }
+
+                if (isResultCapture)
+                {
+                    sb.AppendLine("        // Result capture: unhandled exceptions become a failed Result instead of propagating");
+                }
+
+                sb.Append("        public ");
+                if (hasExceptionHandlers || isResultCapture)
+                {
+                    sb.Append("async ");
+                }
+
+                sb.AppendLine($"{GetInterfaceReturnType(method)} {GetDispatchMethodName(method)}({method.CommandTypeFqn} command, global::System.Threading.CancellationToken ct = default)");
                 sb.AppendLine("        {");
 
                 if (method.AsyncResultTypeFqn != null)
                 {
-                    sb.AppendLine($"            {pipelineType} pipeline = () => this._sp.GetRequiredService<{method.HandlerTypeFqn}>().{method.MethodName}(command{(method.HasCancellationTokenParameter ? ", ct" : "")});");
+                    if (!hasPreProcessors && !hasPostProcessors)
+                    {
+                        sb.AppendLine($"            {pipelineType} pipeline = () => this._sp.GetRequiredService<{method.HandlerTypeFqn}>().{method.MethodName}(command{(method.HasCancellationTokenParameter ? ", ct" : "")});");
+                    }
+                    else
+                    {
+                        sb.AppendLine($"            {pipelineType} pipeline = async () =>");
+                        sb.AppendLine("            {");
+                        foreach (var p in sortedPreProcessors)
+                        {
+                            var preTypeFqn = p.UnboundTypeFqn.Replace("<>", $"<{method.CommandTypeFqn}>");
+                            sb.AppendLine($"                await this._sp.GetRequiredService<{preTypeFqn}>().ProcessAsync(command, ct).ConfigureAwait(false);");
+                        }
+
+                        sb.AppendLine($"                var _result = await this._sp.GetRequiredService<{method.HandlerTypeFqn}>().{method.MethodName}(command{(method.HasCancellationTokenParameter ? ", ct" : "")}).ConfigureAwait(false);");
+                        foreach (var p in sortedPostProcessors)
+                        {
+                            var postTypeFqn = p.UnboundTypeFqn.Replace("<,>", $"<{method.CommandTypeFqn}, {resultFqn}>");
+                            sb.AppendLine($"                await this._sp.GetRequiredService<{postTypeFqn}>().ProcessAsync(command, _result, ct).ConfigureAwait(false);");
+                        }
+
+                        sb.AppendLine("                return _result;");
+                        sb.AppendLine("            };");
+                    }
                 }
                 else
                 {
-                    sb.AppendLine($"            {pipelineType} pipeline = async () => {{ await this._sp.GetRequiredService<{method.HandlerTypeFqn}>().{method.MethodName}(command{(method.HasCancellationTokenParameter ? ", ct" : "")}); return global::AutoDispatch.Unit.Value; }};");
+                    sb.AppendLine($"            {pipelineType} pipeline = async () =>");
+                    sb.AppendLine("            {");
+                    foreach (var p in sortedPreProcessors)
+                    {
+                        var preTypeFqn = p.UnboundTypeFqn.Replace("<>", $"<{method.CommandTypeFqn}>");
+                        sb.AppendLine($"                await this._sp.GetRequiredService<{preTypeFqn}>().ProcessAsync(command, ct).ConfigureAwait(false);");
+                    }
+
+                    sb.AppendLine($"                await this._sp.GetRequiredService<{method.HandlerTypeFqn}>().{method.MethodName}(command{(method.HasCancellationTokenParameter ? ", ct" : "")}).ConfigureAwait(false);");
+                    sb.AppendLine("                var _result = global::AutoDispatch.Unit.Value;");
+                    foreach (var p in sortedPostProcessors)
+                    {
+                        var postTypeFqn = p.UnboundTypeFqn.Replace("<,>", $"<{method.CommandTypeFqn}, {resultFqn}>");
+                        sb.AppendLine($"                await this._sp.GetRequiredService<{postTypeFqn}>().ProcessAsync(command, _result, ct).ConfigureAwait(false);");
+                    }
+
+                    sb.AppendLine("                return _result;");
+                    sb.AppendLine("            };");
                 }
 
                 for (var i = sortedBehaviors.Length - 1; i >= 0; i--)
@@ -539,6 +2396,280 @@ namespace AutoDispatch
                     sb.AppendLine($"            pipeline = () => _b{i}.HandleAsync(command, _p{i}, ct);");
                 }
 
+                if (!hasExceptionHandlers && !isResultCapture)
+                {
+                    sb.AppendLine("            return pipeline();");
+                }
+                else if (method.AsyncResultTypeFqn != null)
+                {
+                    sb.AppendLine("            try");
+                    sb.AppendLine("            {");
+                    sb.AppendLine("                return await pipeline().ConfigureAwait(false);");
+                    sb.AppendLine("            }");
+
+                    var handlerIndex = 0;
+                    foreach (var group in exceptionMiddlewareGroups)
+                    {
+                        sb.AppendLine($"            catch ({group.ExceptionTypeFqn} ex)");
+                        sb.AppendLine("            {");
+                        foreach (var action in group.Actions)
+                        {
+                            var actionTypeFqn = action.UnboundTypeFqn.Replace("<>", $"<{method.CommandTypeFqn}>");
+                            sb.AppendLine($"                await this._sp.GetRequiredService<{actionTypeFqn}>().ExecuteAsync(command, ex, ct).ConfigureAwait(false);");
+                        }
+
+                        foreach (var eh in group.Handlers)
+                        {
+                            var ehTypeFqn = eh.UnboundTypeFqn.Replace("<,>", $"<{method.CommandTypeFqn}, {resultFqn}>");
+                            sb.AppendLine($"                var _eh{handlerIndex} = this._sp.GetRequiredService<{ehTypeFqn}>();");
+                            sb.AppendLine($"                var _er{handlerIndex} = await _eh{handlerIndex}.HandleAsync(command, ex, ct).ConfigureAwait(false);");
+                            sb.AppendLine($"                if (_er{handlerIndex}.IsHandled) return _er{handlerIndex}.Response!;");
+                            handlerIndex++;
+                        }
+
+                        sb.AppendLine("                throw;");
+                        sb.AppendLine("            }");
+                    }
+
+                    if (isResultCapture && !exceptionMiddlewareGroups.Any(static g => g.ExceptionTypeFqn == "global::System.Exception"))
+                    {
+                        sb.AppendLine("            catch (global::System.Exception ex)");
+                        sb.AppendLine("            {");
+                        sb.AppendLine($"                return {GetResultFailExpression(resultFqn)};");
+                        sb.AppendLine("            }");
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("            try");
+                    sb.AppendLine("            {");
+                    sb.AppendLine("                await pipeline().ConfigureAwait(false);");
+                    sb.AppendLine("                return;");
+                    sb.AppendLine("            }");
+
+                    var handlerIndex = 0;
+                    foreach (var group in exceptionMiddlewareGroups)
+                    {
+                        sb.AppendLine($"            catch ({group.ExceptionTypeFqn} ex)");
+                        sb.AppendLine("            {");
+                        foreach (var action in group.Actions)
+                        {
+                            var actionTypeFqn = action.UnboundTypeFqn.Replace("<>", $"<{method.CommandTypeFqn}>");
+                            sb.AppendLine($"                await this._sp.GetRequiredService<{actionTypeFqn}>().ExecuteAsync(command, ex, ct).ConfigureAwait(false);");
+                        }
+
+                        foreach (var eh in group.Handlers)
+                        {
+                            var ehTypeFqn = eh.UnboundTypeFqn.Replace("<,>", $"<{method.CommandTypeFqn}, {resultFqn}>");
+                            sb.AppendLine($"                var _eh{handlerIndex} = this._sp.GetRequiredService<{ehTypeFqn}>();");
+                            sb.AppendLine($"                var _er{handlerIndex} = await _eh{handlerIndex}.HandleAsync(command, ex, ct).ConfigureAwait(false);");
+                            sb.AppendLine($"                if (_er{handlerIndex}.IsHandled) return;");
+                            handlerIndex++;
+                        }
+
+                        sb.AppendLine("                throw;");
+                        sb.AppendLine("            }");
+                    }
+                }
+
+                sb.AppendLine("        }");
+                sb.AppendLine();
+            }
+        }
+
+        foreach (var group in notificationGroups)
+        {
+            var handlerNames = string.Join(", ", group.Methods.Select(static m => GetShortTypeName(m.HandlerTypeFqn)));
+            var hasNotificationBehaviors = allNotificationBehaviors.Length > 0;
+
+            if (!hasNotificationBehaviors)
+            {
+                if (!group.ParallelPublish)
+                {
+                    // Fan-out publish: every registered handler for this notification type runs in
+                    // deterministic (handler-type-name) order. A handler throwing stops the remaining
+                    // handlers from running, matching MediatR's default ForeachAwaitPublisher behavior.
+                    sb.AppendLine($"        // Publish fan-out (sequential): {handlerNames}");
+                    sb.AppendLine($"        public async global::System.Threading.Tasks.Task PublishAsync({group.NotificationTypeFqn} notification, global::System.Threading.CancellationToken ct = default)");
+                    sb.AppendLine("        {");
+
+                    foreach (var method in group.Methods)
+                    {
+                        sb.Append("            await this._sp.GetRequiredService<");
+                        sb.Append(method.HandlerTypeFqn);
+                        sb.Append(">().HandleAsync(notification");
+                        if (method.HasCancellationTokenParameter)
+                        {
+                            sb.Append(", ct");
+                        }
+
+                        sb.AppendLine(").ConfigureAwait(false);");
+                    }
+
+                    sb.AppendLine("        }");
+                    sb.AppendLine();
+                }
+                else
+                {
+                    // [ParallelPublish] fan-out: every registered handler for this notification type
+                    // is started immediately (via PublishTaskHelpers.SafeInvoke, which converts a
+                    // synchronous throw into a faulted task) and awaited together via Task.WhenAll,
+                    // matching MediatR's TaskWhenAllPublisher. All handlers run even if one throws;
+                    // failures surface as the first exception (or an AggregateException if more than
+                    // one handler faults and the caller inspects it directly).
+                    sb.AppendLine($"        // Publish fan-out (parallel via Task.WhenAll): {handlerNames}");
+                    sb.AppendLine($"        public global::System.Threading.Tasks.Task PublishAsync({group.NotificationTypeFqn} notification, global::System.Threading.CancellationToken ct = default)");
+                    sb.AppendLine("            => global::System.Threading.Tasks.Task.WhenAll(");
+
+                    for (var i = 0; i < group.Methods.Count; i++)
+                    {
+                        var method = group.Methods[i];
+                        sb.Append("                global::AutoDispatch.PublishTaskHelpers.SafeInvoke(() => this._sp.GetRequiredService<");
+                        sb.Append(method.HandlerTypeFqn);
+                        sb.Append(">().HandleAsync(notification");
+                        if (method.HasCancellationTokenParameter)
+                        {
+                            sb.Append(", ct");
+                        }
+
+                        sb.Append(')');
+                        sb.Append(')');
+                        sb.AppendLine(i < group.Methods.Count - 1 ? "," : ");");
+                    }
+
+                    sb.AppendLine();
+                }
+            }
+            else
+            {
+                // One or more [NotificationBehavior] types are registered — the entire fan-out
+                // (sequential or parallel) is wrapped as the innermost step of a
+                // Func<Task>-based pipeline, exactly like command behaviors wrap a handler call.
+                // Unlike [Behavior], which only sees a single command, a notification behavior
+                // wraps every handler subscribed to this notification type at once (there is no
+                // MediatR equivalent for this).
+                var behaviorNames = string.Join(", ", allNotificationBehaviors.Select(static b => GetShortTypeName(b.UnboundTypeFqn)));
+                sb.AppendLine($"        // Publish fan-out ({(group.ParallelPublish ? "parallel via Task.WhenAll" : "sequential")}), wrapped by notification behaviors: {behaviorNames}");
+                sb.AppendLine($"        public global::System.Threading.Tasks.Task PublishAsync({group.NotificationTypeFqn} notification, global::System.Threading.CancellationToken ct = default)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            global::System.Func<global::System.Threading.Tasks.Task> pipeline = async () =>");
+                sb.AppendLine("            {");
+
+                if (!group.ParallelPublish)
+                {
+                    foreach (var method in group.Methods)
+                    {
+                        sb.Append("                await this._sp.GetRequiredService<");
+                        sb.Append(method.HandlerTypeFqn);
+                        sb.Append(">().HandleAsync(notification");
+                        if (method.HasCancellationTokenParameter)
+                        {
+                            sb.Append(", ct");
+                        }
+
+                        sb.AppendLine(").ConfigureAwait(false);");
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("                await global::System.Threading.Tasks.Task.WhenAll(");
+
+                    for (var i = 0; i < group.Methods.Count; i++)
+                    {
+                        var method = group.Methods[i];
+                        sb.Append("                    global::AutoDispatch.PublishTaskHelpers.SafeInvoke(() => this._sp.GetRequiredService<");
+                        sb.Append(method.HandlerTypeFqn);
+                        sb.Append(">().HandleAsync(notification");
+                        if (method.HasCancellationTokenParameter)
+                        {
+                            sb.Append(", ct");
+                        }
+
+                        sb.Append(')');
+                        sb.Append(')');
+                        sb.AppendLine(i < group.Methods.Count - 1 ? "," : ").ConfigureAwait(false);");
+                    }
+                }
+
+                sb.AppendLine("            };");
+                sb.AppendLine();
+
+                for (var i = allNotificationBehaviors.Length - 1; i >= 0; i--)
+                {
+                    var behavior = allNotificationBehaviors[i];
+                    var behaviorTypeFqn = behavior.UnboundTypeFqn.Replace("<>", $"<{group.NotificationTypeFqn}>");
+                    sb.AppendLine($"            var _nb{i} = this._sp.GetRequiredService<{behaviorTypeFqn}>();");
+                    sb.AppendLine($"            var _np{i} = pipeline;");
+                    sb.AppendLine($"            pipeline = () => _nb{i}.HandleAsync(notification, _np{i}, ct);");
+                }
+
+                sb.AppendLine();
+                sb.AppendLine("            return pipeline();");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+            }
+        }
+
+        foreach (var method in streamMethods)
+        {
+            // Streaming queries are request/response like Send — exactly one handler per query
+            // type. With no [StreamBehavior]s registered, the generated method delegates
+            // directly to the handler's async stream with no buffering. With one or more
+            // [StreamBehavior]s, the generated method builds a lazy pipeline of nested
+            // Func<IAsyncEnumerable<T>> calls, matching the command pipeline's semantics but
+            // without Task-wrapping (HandleAsync returns the enumerable directly; only
+            // enumerating it awaits anything).
+            AppendDocComment(sb, method.DocCommentXml, "        ");
+
+            var sortedStreamBehaviors = allStreamBehaviors
+                .Where(b => CommandSatisfiesConstraints(compilation, method.QueryTypeFqn, b.QueryConstraintTypeFqns))
+                .ToArray();
+            var hasStreamBehaviors = sortedStreamBehaviors.Length > 0;
+
+            if (!hasStreamBehaviors)
+            {
+                sb.Append("        public global::System.Collections.Generic.IAsyncEnumerable<");
+                sb.Append(method.ResultTypeFqn);
+                sb.Append("> StreamAsync(");
+                sb.Append(method.QueryTypeFqn);
+                sb.AppendLine(" query, global::System.Threading.CancellationToken ct = default)");
+                sb.Append("            => this._sp.GetRequiredService<");
+                sb.Append(method.HandlerTypeFqn);
+                sb.Append(">().HandleAsync(query");
+                if (method.HasCancellationTokenParameter)
+                {
+                    sb.Append(", ct");
+                }
+
+                sb.AppendLine(");");
+                sb.AppendLine();
+            }
+            else
+            {
+                var handlerShortName = GetShortTypeName(method.HandlerTypeFqn);
+                var pipelineOrder = string.Join(" -> ", sortedStreamBehaviors.Select(static b => GetShortTypeName(b.UnboundTypeFqn)));
+                var pipelineType = $"global::System.Func<global::System.Collections.Generic.IAsyncEnumerable<{method.ResultTypeFqn}>>";
+
+                sb.AppendLine($"        // Stream pipeline: {pipelineOrder} -> {handlerShortName}.HandleAsync");
+                sb.Append("        public global::System.Collections.Generic.IAsyncEnumerable<");
+                sb.Append(method.ResultTypeFqn);
+                sb.Append("> StreamAsync(");
+                sb.Append(method.QueryTypeFqn);
+                sb.AppendLine(" query, global::System.Threading.CancellationToken ct = default)");
+                sb.AppendLine("        {");
+                sb.Append($"            {pipelineType} pipeline = () => this._sp.GetRequiredService<{method.HandlerTypeFqn}>().HandleAsync(query");
+                sb.Append(method.HasCancellationTokenParameter ? ", ct" : string.Empty);
+                sb.AppendLine(");");
+
+                for (var i = sortedStreamBehaviors.Length - 1; i >= 0; i--)
+                {
+                    var b = sortedStreamBehaviors[i];
+                    var behaviorTypeFqn = b.UnboundTypeFqn.Replace("<,>", $"<{method.QueryTypeFqn}, {method.ResultTypeFqn}>");
+                    sb.AppendLine($"            var _sb{i} = this._sp.GetRequiredService<{behaviorTypeFqn}>();");
+                    sb.AppendLine($"            var _sp{i} = pipeline;");
+                    sb.AppendLine($"            pipeline = () => _sb{i}.HandleAsync(query, _sp{i}, ct);");
+                }
+
                 sb.AppendLine("            return pipeline();");
                 sb.AppendLine("        }");
                 sb.AppendLine();
@@ -546,11 +2677,167 @@ namespace AutoDispatch
         }
 
         sb.AppendLine("    }");
+        sb.AppendLine();
+        AppendTracingDispatcher(sb, methods, notificationGroups, streamMethods);
         sb.AppendLine("}");
         return sb.ToString();
     }
 
-    private static string GenerateRegistrationSource(Dictionary<string, string> registrations, IReadOnlyList<BehaviorInfo> behaviors)
+    /// <summary>
+    /// Generates <c>TracingDispatcher</c>: an <see cref="IDispatcher"/> decorator that wraps every
+    /// Send/Publish/Stream call in an <see cref="global::System.Diagnostics.Activity"/> from the
+    /// "AutoDispatch" <see cref="global::System.Diagnostics.ActivitySource"/>. It is always generated
+    /// (so it's available for manual composition) but only wired into DI as the resolved
+    /// <c>IDispatcher</c> when a caller opts in via <c>AddAutoDispatch(o =&gt; o.EnableTracing = true)</c>.
+    /// With no listener subscribed (the default, e.g. no OpenTelemetry SDK configured),
+    /// <c>StartActivity</c> returns null and every <c>activity?.</c> call below is a no-op, so the
+    /// decorator costs nothing beyond one extra virtual dispatch when tracing isn't actually observed.
+    /// </summary>
+    private static void AppendTracingDispatcher(StringBuilder sb, IReadOnlyList<DispatchMethodInfo> methods, IReadOnlyList<NotificationGroup> notificationGroups, IReadOnlyList<StreamMethodInfo> streamMethods)
+    {
+        sb.AppendLine("    /// <summary>");
+        sb.AppendLine("    /// Tracing decorator for <see cref=\"IDispatcher\"/>. See <see cref=\"AutoDispatchTelemetry\"/>.");
+        sb.AppendLine("    /// </summary>");
+        sb.AppendLine("    internal sealed class TracingDispatcher : IDispatcher");
+        sb.AppendLine("    {");
+        sb.AppendLine("        private readonly global::AutoDispatch.Dispatcher _inner;");
+        sb.AppendLine();
+        sb.AppendLine("        public TracingDispatcher(global::AutoDispatch.Dispatcher inner) => _inner = inner;");
+        sb.AppendLine();
+
+        foreach (var method in methods)
+        {
+            var interfaceReturn = GetInterfaceReturnType(method);
+            var methodName = GetDispatchMethodName(method);
+            var shortCommandName = GetShortTypeName(method.CommandTypeFqn);
+
+            sb.Append("        public ");
+            if (method.IsAsync)
+            {
+                sb.Append("async ");
+            }
+
+            sb.Append(interfaceReturn);
+            sb.Append(' ');
+            sb.Append(methodName);
+            sb.Append('(');
+            sb.Append(method.CommandTypeFqn);
+            sb.Append(" command");
+            if (method.IsAsync)
+            {
+                sb.Append(", global::System.Threading.CancellationToken ct = default");
+            }
+
+            sb.AppendLine(")");
+            sb.AppendLine("        {");
+            sb.AppendLine($"            using var activity = global::AutoDispatch.AutoDispatchTelemetry.ActivitySource.StartActivity(\"AutoDispatch.{methodName}\", global::System.Diagnostics.ActivityKind.Internal);");
+            sb.AppendLine($"            activity?.SetTag(\"autodispatch.command_type\", \"{shortCommandName}\");");
+            sb.AppendLine("            try");
+            sb.AppendLine("            {");
+            if (method.IsAsync)
+            {
+                if (method.AsyncResultTypeFqn != null)
+                {
+                    sb.AppendLine($"                return await _inner.{methodName}(command, ct).ConfigureAwait(false);");
+                }
+                else
+                {
+                    sb.AppendLine($"                await _inner.{methodName}(command, ct).ConfigureAwait(false);");
+                }
+            }
+            else if (interfaceReturn == "void")
+            {
+                sb.AppendLine($"                _inner.{methodName}(command);");
+            }
+            else
+            {
+                sb.AppendLine($"                return _inner.{methodName}(command);");
+            }
+
+            sb.AppendLine("            }");
+            sb.AppendLine("            catch (global::System.Exception ex)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                activity?.SetStatus(global::System.Diagnostics.ActivityStatusCode.Error, ex.Message);");
+            sb.AppendLine("                activity?.SetTag(\"error.type\", ex.GetType().FullName);");
+            sb.AppendLine("                throw;");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        foreach (var group in notificationGroups)
+        {
+            var shortNotificationName = GetShortTypeName(group.NotificationTypeFqn);
+
+            sb.Append("        public async global::System.Threading.Tasks.Task PublishAsync(");
+            sb.Append(group.NotificationTypeFqn);
+            sb.AppendLine(" notification, global::System.Threading.CancellationToken ct = default)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            using var activity = global::AutoDispatch.AutoDispatchTelemetry.ActivitySource.StartActivity(\"AutoDispatch.PublishAsync\", global::System.Diagnostics.ActivityKind.Internal);");
+            sb.AppendLine($"            activity?.SetTag(\"autodispatch.notification_type\", \"{shortNotificationName}\");");
+            sb.AppendLine("            try");
+            sb.AppendLine("            {");
+            sb.AppendLine("                await _inner.PublishAsync(notification, ct).ConfigureAwait(false);");
+            sb.AppendLine("            }");
+            sb.AppendLine("            catch (global::System.Exception ex)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                activity?.SetStatus(global::System.Diagnostics.ActivityStatusCode.Error, ex.Message);");
+            sb.AppendLine("                activity?.SetTag(\"error.type\", ex.GetType().FullName);");
+            sb.AppendLine("                throw;");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        foreach (var method in streamMethods)
+        {
+            var shortQueryName = GetShortTypeName(method.QueryTypeFqn);
+
+            sb.Append("        public async global::System.Collections.Generic.IAsyncEnumerable<");
+            sb.Append(method.ResultTypeFqn);
+            sb.Append("> StreamAsync(");
+            sb.Append(method.QueryTypeFqn);
+            sb.AppendLine(" query, [global::System.Runtime.CompilerServices.EnumeratorCancellation] global::System.Threading.CancellationToken ct = default)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            using var activity = global::AutoDispatch.AutoDispatchTelemetry.ActivitySource.StartActivity(\"AutoDispatch.StreamAsync\", global::System.Diagnostics.ActivityKind.Internal);");
+            sb.AppendLine($"            activity?.SetTag(\"autodispatch.query_type\", \"{shortQueryName}\");");
+            sb.AppendLine("            var enumerator = _inner.StreamAsync(query, ct).GetAsyncEnumerator(ct);");
+            sb.AppendLine("            try");
+            sb.AppendLine("            {");
+            sb.AppendLine("                while (true)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    bool moved;");
+            sb.AppendLine("                    try");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        moved = await enumerator.MoveNextAsync().ConfigureAwait(false);");
+            sb.AppendLine("                    }");
+            sb.AppendLine("                    catch (global::System.Exception ex)");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        activity?.SetStatus(global::System.Diagnostics.ActivityStatusCode.Error, ex.Message);");
+            sb.AppendLine("                        activity?.SetTag(\"error.type\", ex.GetType().FullName);");
+            sb.AppendLine("                        throw;");
+            sb.AppendLine("                    }");
+            sb.AppendLine();
+            sb.AppendLine("                    if (!moved)");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        break;");
+            sb.AppendLine("                    }");
+            sb.AppendLine();
+            sb.AppendLine("                    yield return enumerator.Current;");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
+            sb.AppendLine("            finally");
+            sb.AppendLine("            {");
+            sb.AppendLine("                await enumerator.DisposeAsync().ConfigureAwait(false);");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("    }");
+    }
+
+    private static string GenerateRegistrationSource(Dictionary<string, string> registrations, IReadOnlyList<BehaviorInfo> behaviors, IReadOnlyList<NotificationBehaviorInfo> notificationBehaviors, IReadOnlyList<StreamBehaviorInfo> streamBehaviors, IReadOnlyList<ExceptionHandlerInfo> exceptionHandlers, IReadOnlyList<ExceptionActionInfo> exceptionActions, IReadOnlyList<PreProcessorInfo> preProcessors, IReadOnlyList<PostProcessorInfo> postProcessors, IReadOnlyList<ValidatorInfo> validators)
     {
         var sb = new StringBuilder();
         sb.AppendLine("// <auto-generated by AutoDispatch.Generator/>");
@@ -559,11 +2846,27 @@ namespace AutoDispatch
         sb.AppendLine();
         sb.AppendLine("namespace AutoDispatch");
         sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>Options for <c>AddAutoDispatch</c>.</summary>");
+        sb.AppendLine("    public sealed class AutoDispatchOptions");
+        sb.AppendLine("    {");
+        sb.AppendLine("        /// <summary>");
+        sb.AppendLine("        /// When <see langword=\"true\"/>, <c>IDispatcher</c> resolves to a <c>TracingDispatcher</c> that wraps");
+        sb.AppendLine("        /// every Send/Publish/Stream call in an <see cref=\"global::System.Diagnostics.Activity\"/> from the");
+        sb.AppendLine("        /// \"AutoDispatch\" <see cref=\"global::System.Diagnostics.ActivitySource\"/> (see <c>AutoDispatchTelemetry</c>).");
+        sb.AppendLine("        /// Default is <see langword=\"false\"/> — zero tracing overhead unless explicitly opted in.");
+        sb.AppendLine("        /// </summary>");
+        sb.AppendLine("        public bool EnableTracing { get; set; }");
+        sb.AppendLine("    }");
+        sb.AppendLine();
         sb.AppendLine("    public static class AutoDispatchServiceCollectionExtensions");
         sb.AppendLine("    {");
         sb.AppendLine("        public static global::Microsoft.Extensions.DependencyInjection.IServiceCollection AddAutoDispatch(");
-        sb.AppendLine("            this global::Microsoft.Extensions.DependencyInjection.IServiceCollection services)");
+        sb.AppendLine("            this global::Microsoft.Extensions.DependencyInjection.IServiceCollection services,");
+        sb.AppendLine("            global::System.Action<global::AutoDispatch.AutoDispatchOptions>? configure = null)");
         sb.AppendLine("        {");
+        sb.AppendLine("            var options = new global::AutoDispatch.AutoDispatchOptions();");
+        sb.AppendLine("            configure?.Invoke(options);");
+        sb.AppendLine();
 
         foreach (var kvp in registrations.OrderBy(k => k.Key, StringComparer.Ordinal))
         {
@@ -579,7 +2882,56 @@ namespace AutoDispatch
             sb.AppendLine($"            services.AddScoped(typeof({behavior.UnboundTypeFqn}));");
         }
 
-        sb.AppendLine("            services.AddScoped<global::AutoDispatch.IDispatcher, global::AutoDispatch.Dispatcher>();");
+        foreach (var behavior in notificationBehaviors.OrderBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({behavior.UnboundTypeFqn}));");
+        }
+
+        foreach (var behavior in streamBehaviors.OrderBy(static b => b.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({behavior.UnboundTypeFqn}));");
+        }
+
+        foreach (var handler in exceptionHandlers.OrderBy(static e => e.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({handler.UnboundTypeFqn}));");
+        }
+
+        foreach (var action in exceptionActions.OrderBy(static a => a.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({action.UnboundTypeFqn}));");
+        }
+
+        foreach (var processor in preProcessors.OrderBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({processor.UnboundTypeFqn}));");
+        }
+
+        foreach (var processor in postProcessors.OrderBy(static p => p.UnboundTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof({processor.UnboundTypeFqn}));");
+        }
+
+        // Every FluentValidation validator class found in the compilation is auto-registered as
+        // IValidator<TRequest> so AutoDispatchValidationPreProcessor<TCommand> (see
+        // AutoDispatch.Validation.g.cs) can resolve it with zero manual DI setup — no need to call
+        // FluentValidation's own AddValidatorsFromAssembly or register each validator by hand.
+        foreach (var validator in validators.OrderBy(static v => v.ValidatorTypeFqn, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"            services.AddScoped(typeof(global::FluentValidation.IValidator<{validator.RequestTypeFqn}>), typeof({validator.ValidatorTypeFqn}));");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("            if (options.EnableTracing)");
+        sb.AppendLine("            {");
+        sb.AppendLine("                services.AddScoped<global::AutoDispatch.Dispatcher>();");
+        sb.AppendLine("                services.AddScoped<global::AutoDispatch.IDispatcher>(sp => new global::AutoDispatch.TracingDispatcher(sp.GetRequiredService<global::AutoDispatch.Dispatcher>()));");
+        sb.AppendLine("            }");
+        sb.AppendLine("            else");
+        sb.AppendLine("            {");
+        sb.AppendLine("                services.AddScoped<global::AutoDispatch.IDispatcher, global::AutoDispatch.Dispatcher>();");
+        sb.AppendLine("            }");
+        sb.AppendLine();
         sb.AppendLine("            return services;");
         sb.AppendLine("        }");
         sb.AppendLine("    }");
@@ -622,6 +2974,175 @@ namespace AutoDispatch
     private static string ToFullyQualified(ITypeSymbol typeSymbol) =>
         typeSymbol.ToDisplayString(FullyQualifiedFormat);
 
+    /// <summary>
+    /// Extracts the fully-qualified names of any named-type (interface/base class) constraints
+    /// declared on a generic type parameter — e.g. <c>where TCommand : IAudited</c>. Special
+    /// constraints (<c>class</c>, <c>struct</c>, <c>new()</c>, <c>notnull</c>) are ignored since
+    /// they don't narrow which commands a behavior/processor applies to.
+    /// </summary>
+    private static ImmutableArray<string> GetNamedConstraintTypeFqns(ITypeParameterSymbol typeParameter) =>
+        typeParameter.ConstraintTypes
+            .Where(static t => t.TypeKind is TypeKind.Interface or TypeKind.Class)
+            .Select(ToFullyQualified)
+            .ToImmutableArray();
+
+    /// <summary>
+    /// Returns whether <paramref name="commandTypeFqn"/> (resolved against <paramref name="compilation"/>)
+    /// satisfies every constraint in <paramref name="constraintTypeFqns"/>, so a constrained
+    /// <c>[Behavior]</c>/<c>[PreProcessor]</c>/<c>[PostProcessor]</c>/<c>[StreamBehavior]</c> is only
+    /// applied to commands/queries that actually match its <c>where TCommand : ...</c> clause,
+    /// instead of unconditionally to every command in the compilation. Fails open (returns
+    /// <see langword="true"/>) when a type can't be resolved — e.g. a generic constraint type like
+    /// <c>IMarker&lt;T&gt;</c>, which isn't supported yet — so an unsupported constraint shape never
+    /// silently drops a behavior instead of over-applying it.
+    /// </summary>
+    private static bool CommandSatisfiesConstraints(Compilation compilation, string commandTypeFqn, ImmutableArray<string> constraintTypeFqns)
+    {
+        if (constraintTypeFqns.IsDefaultOrEmpty)
+        {
+            return true;
+        }
+
+        var commandType = ResolveNamedType(compilation, commandTypeFqn);
+        if (commandType is null)
+        {
+            return true;
+        }
+
+        foreach (var constraintTypeFqn in constraintTypeFqns)
+        {
+            var constraintType = ResolveNamedType(compilation, constraintTypeFqn);
+            if (constraintType is null)
+            {
+                continue;
+            }
+
+            if (!TypeSatisfiesConstraint(commandType, constraintType))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Resolves a simple (non-generic) fully-qualified type name back to a symbol via <see cref="Compilation.GetTypeByMetadataName"/>.</summary>
+    private static INamedTypeSymbol? ResolveNamedType(Compilation compilation, string fullyQualifiedName)
+    {
+        var name = fullyQualifiedName;
+        if (name.StartsWith("global::", StringComparison.Ordinal))
+        {
+            name = name.Substring("global::".Length);
+        }
+
+        // Generic type names (e.g. "My.Marker<int>") aren't resolvable via GetTypeByMetadataName
+        // without converting to metadata arity syntax; not supported yet, so fail open.
+        return name.IndexOf('<') >= 0 ? null : compilation.GetTypeByMetadataName(name);
+    }
+
+    private static bool TypeSatisfiesConstraint(ITypeSymbol candidate, ITypeSymbol constraint)
+    {
+        if (SymbolEqualityComparer.Default.Equals(candidate, constraint))
+        {
+            return true;
+        }
+
+        if (constraint.TypeKind == TypeKind.Interface)
+        {
+            return candidate.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, constraint));
+        }
+
+        for (var baseType = candidate.BaseType; baseType is not null; baseType = baseType.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(baseType, constraint))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Reports AD027 for any constrained <c>[Behavior]</c>/<c>[PreProcessor]</c>/<c>[PostProcessor]</c>/
+    /// <c>[StreamBehavior]</c> whose constraint doesn't match any command/query actually registered
+    /// in this compilation — it would otherwise be generated (registered for DI) but never woven
+    /// into any pipeline, which usually means a typo'd or overly-narrow constraint.
+    /// </summary>
+    private static void ReportUnmatchedConstraints(
+        SourceProductionContext context,
+        Compilation compilation,
+        IReadOnlyList<BehaviorInfo> behaviors,
+        IReadOnlyList<PreProcessorInfo> preProcessors,
+        IReadOnlyList<PostProcessorInfo> postProcessors,
+        IReadOnlyList<StreamBehaviorInfo> streamBehaviors,
+        IReadOnlyList<DispatchMethodInfo> dispatchMethods,
+        IReadOnlyList<StreamMethodInfo> streamMethods)
+    {
+        foreach (var b in behaviors)
+        {
+            if (b.CommandConstraintTypeFqns.IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            if (dispatchMethods.Any(m => CommandSatisfiesConstraints(compilation, m.CommandTypeFqn, b.CommandConstraintTypeFqns)))
+            {
+                continue;
+            }
+
+            context.ReportDiagnostic(Diagnostic.Create(AD027, b.Location, GetShortTypeName(b.UnboundTypeFqn), DescribeConstraints(b.CommandConstraintTypeFqns)));
+        }
+
+        foreach (var p in preProcessors)
+        {
+            if (p.CommandConstraintTypeFqns.IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            if (dispatchMethods.Any(m => CommandSatisfiesConstraints(compilation, m.CommandTypeFqn, p.CommandConstraintTypeFqns)))
+            {
+                continue;
+            }
+
+            context.ReportDiagnostic(Diagnostic.Create(AD027, p.Location, GetShortTypeName(p.UnboundTypeFqn), DescribeConstraints(p.CommandConstraintTypeFqns)));
+        }
+
+        foreach (var p in postProcessors)
+        {
+            if (p.CommandConstraintTypeFqns.IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            if (dispatchMethods.Any(m => CommandSatisfiesConstraints(compilation, m.CommandTypeFqn, p.CommandConstraintTypeFqns)))
+            {
+                continue;
+            }
+
+            context.ReportDiagnostic(Diagnostic.Create(AD027, p.Location, GetShortTypeName(p.UnboundTypeFqn), DescribeConstraints(p.CommandConstraintTypeFqns)));
+        }
+
+        foreach (var b in streamBehaviors)
+        {
+            if (b.QueryConstraintTypeFqns.IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            if (streamMethods.Any(m => CommandSatisfiesConstraints(compilation, m.QueryTypeFqn, b.QueryConstraintTypeFqns)))
+            {
+                continue;
+            }
+
+            context.ReportDiagnostic(Diagnostic.Create(AD027, b.Location, GetShortTypeName(b.UnboundTypeFqn), DescribeConstraints(b.QueryConstraintTypeFqns)));
+        }
+    }
+
+    private static string DescribeConstraints(ImmutableArray<string> constraintTypeFqns) =>
+        string.Join(" & ", constraintTypeFqns.Select(GetShortTypeName));
+
     private static string GetDispatchMethodName(DispatchMethodInfo method) =>
         method.IsAsync ? "SendAsync" : "Send";
 
@@ -644,12 +3165,38 @@ namespace AutoDispatch
         return lastDot >= 0 ? name.Substring(lastDot + 1) : name;
     }
 
+    /// <summary>
+    /// Whether an async dispatch method's result type is <c>AutoDispatch.Result</c> or
+    /// <c>AutoDispatch.Result&lt;T&gt;</c> — the trigger for automatic exception-to-Result capture
+    /// (see the async dispatch method generation in <see cref="GenerateDispatcherSource"/>).
+    /// </summary>
+    private static bool IsResultReturnType(string resultTypeFqn) =>
+        resultTypeFqn == "global::AutoDispatch.Result" ||
+        resultTypeFqn.StartsWith("global::AutoDispatch.Result<", StringComparison.Ordinal);
+
+    /// <summary>Builds the <c>Result.Fail(...)</c>/<c>Result&lt;T&gt;.Fail(...)</c> expression used to convert a caught exception into a failed Result.</summary>
+    private static string GetResultFailExpression(string resultTypeFqn) =>
+        resultTypeFqn == "global::AutoDispatch.Result"
+            ? "global::AutoDispatch.Result.Fail(ex.Message)"
+            : $"{resultTypeFqn}.Fail(ex.Message)";
+
     private static string GetInterfaceReturnType(DispatchMethodInfo method) =>
         method.ReturnTypeFqn;
 
     private static string? GetAsyncResultTypeFqn(ITypeSymbol returnType)
     {
         if (returnType is INamedTypeSymbol { TypeArguments.Length: 1 } named)
+        {
+            return ToFullyQualified(named.TypeArguments[0]);
+        }
+
+        return null;
+    }
+
+    private static string? GetAsyncEnumerableResultTypeFqn(ITypeSymbol returnType)
+    {
+        if (returnType is INamedTypeSymbol { TypeArguments.Length: 1 } named &&
+            named.ConstructedFrom.ToDisplayString() == "System.Collections.Generic.IAsyncEnumerable<T>")
         {
             return ToFullyQualified(named.TypeArguments[0]);
         }
@@ -733,7 +3280,8 @@ namespace AutoDispatch
                 Order = order,
                 SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
                 SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
-                Location = location
+                Location = location,
+                CommandConstraintTypeFqns = GetNamedConstraintTypeFqns(typeParameters[0])
             }
         };
     }
@@ -780,6 +3328,758 @@ namespace AutoDispatch
                 !SymbolEqualityComparer.Default.Equals(nextResultType.OriginalDefinition, taskType) ||
                 nextResultType.TypeArguments.Length != 1 ||
                 !SymbolEqualityComparer.Default.Equals(nextResultType.TypeArguments[0], typeSymbol.TypeParameters[1]))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static NotificationBehaviorCandidate? TransformNotificationBehavior(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var behaviorDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 1)
+        {
+            return new NotificationBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD028,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        var notificationBehaviorType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.INotificationPipelineBehavior`1");
+        var typeParameter = typeSymbol.TypeParameters[0];
+        var implementsNotificationBehavior =
+            notificationBehaviorType is not null &&
+            typeSymbol.AllInterfaces.Any(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, notificationBehaviorType) &&
+                interfaceSymbol.TypeArguments.Length == 1 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameter));
+
+        if (!implementsNotificationBehavior)
+        {
+            return new NotificationBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD029,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        if (!HasValidNotificationBehaviorHandleAsync(typeSymbol, context.SemanticModel.Compilation))
+        {
+            return new NotificationBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD030,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        return new NotificationBehaviorCandidate
+        {
+            NotificationBehavior = new NotificationBehaviorInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location
+            }
+        };
+    }
+
+    private static bool HasValidNotificationBehaviorHandleAsync(INamedTypeSymbol typeSymbol, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+        var funcType = compilation.GetTypeByMetadataName("System.Func`1");
+
+        if (cancellationTokenType is null || taskType is null || funcType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 3 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[2].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (method.ReturnType is not INamedTypeSymbol returnType ||
+                !SymbolEqualityComparer.Default.Equals(returnType.OriginalDefinition, taskType) ||
+                returnType.TypeArguments.Length != 0)
+            {
+                continue;
+            }
+
+            if (method.Parameters[1].Type is not INamedTypeSymbol nextType ||
+                !SymbolEqualityComparer.Default.Equals(nextType.OriginalDefinition, funcType) ||
+                nextType.TypeArguments.Length != 1)
+            {
+                continue;
+            }
+
+            if (nextType.TypeArguments[0] is not INamedTypeSymbol nextResultType ||
+                !SymbolEqualityComparer.Default.Equals(nextResultType.OriginalDefinition, taskType) ||
+                nextResultType.TypeArguments.Length != 0)
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static StreamBehaviorCandidate? TransformStreamBehavior(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var behaviorDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 2)
+        {
+            return new StreamBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD012,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        var streamPipelineBehaviorType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.IStreamPipelineBehavior`2");
+        var typeParameters = typeSymbol.TypeParameters;
+        var implementsStreamPipelineBehavior =
+            streamPipelineBehaviorType is not null &&
+            typeSymbol.AllInterfaces.Any(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, streamPipelineBehaviorType) &&
+                interfaceSymbol.TypeArguments.Length == 2 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameters[0]) &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[1], typeParameters[1]));
+
+        if (!implementsStreamPipelineBehavior)
+        {
+            return new StreamBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD013,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        if (!HasValidStreamBehaviorHandleAsync(typeSymbol, context.SemanticModel.Compilation))
+        {
+            return new StreamBehaviorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD014,
+                    location,
+                    behaviorDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        return new StreamBehaviorCandidate
+        {
+            Behavior = new StreamBehaviorInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location,
+                QueryConstraintTypeFqns = GetNamedConstraintTypeFqns(typeParameters[0])
+            }
+        };
+    }
+
+    private static bool HasValidStreamBehaviorHandleAsync(INamedTypeSymbol typeSymbol, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var asyncEnumerableType = compilation.GetTypeByMetadataName("System.Collections.Generic.IAsyncEnumerable`1");
+        var funcType = compilation.GetTypeByMetadataName("System.Func`1");
+
+        if (cancellationTokenType is null || asyncEnumerableType is null || funcType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 3 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[2].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (method.ReturnType is not INamedTypeSymbol returnType ||
+                !SymbolEqualityComparer.Default.Equals(returnType.OriginalDefinition, asyncEnumerableType) ||
+                returnType.TypeArguments.Length != 1 ||
+                !SymbolEqualityComparer.Default.Equals(returnType.TypeArguments[0], typeSymbol.TypeParameters[1]))
+            {
+                continue;
+            }
+
+            if (method.Parameters[1].Type is not INamedTypeSymbol nextType ||
+                !SymbolEqualityComparer.Default.Equals(nextType.OriginalDefinition, funcType) ||
+                nextType.TypeArguments.Length != 1)
+            {
+                continue;
+            }
+
+            if (nextType.TypeArguments[0] is not INamedTypeSymbol nextResultType ||
+                !SymbolEqualityComparer.Default.Equals(nextResultType.OriginalDefinition, asyncEnumerableType) ||
+                nextResultType.TypeArguments.Length != 1 ||
+                !SymbolEqualityComparer.Default.Equals(nextResultType.TypeArguments[0], typeSymbol.TypeParameters[1]))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static ExceptionHandlerCandidate? TransformExceptionHandler(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var handlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 2)
+        {
+            return new ExceptionHandlerCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD015,
+                    location,
+                    handlerDisplayName))
+            };
+        }
+
+        var exceptionHandlerType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.IExceptionHandler`3");
+        var typeParameters = typeSymbol.TypeParameters;
+        var exceptionInterface = exceptionHandlerType is null
+            ? null
+            : typeSymbol.AllInterfaces.FirstOrDefault(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, exceptionHandlerType) &&
+                interfaceSymbol.TypeArguments.Length == 3 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameters[0]) &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[1], typeParameters[1]) &&
+                interfaceSymbol.TypeArguments[2] is not ITypeParameterSymbol);
+
+        if (exceptionInterface is null)
+        {
+            return new ExceptionHandlerCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD016,
+                    location,
+                    handlerDisplayName))
+            };
+        }
+
+        var exceptionType = exceptionInterface.TypeArguments[2];
+
+        if (!HasValidExceptionHandlerHandleAsync(typeSymbol, exceptionType, context.SemanticModel.Compilation))
+        {
+            return new ExceptionHandlerCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD017,
+                    location,
+                    handlerDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        var depth = 0;
+        for (var t = exceptionType.BaseType; t is not null; t = t.BaseType)
+        {
+            depth++;
+        }
+
+        return new ExceptionHandlerCandidate
+        {
+            ExceptionHandler = new ExceptionHandlerInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                ExceptionTypeFqn = ToFullyQualified(exceptionType),
+                ExceptionDepth = depth,
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location
+            }
+        };
+    }
+
+    private static bool HasValidExceptionHandlerHandleAsync(INamedTypeSymbol typeSymbol, ITypeSymbol exceptionType, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task`1");
+        var resultType = compilation.GetTypeByMetadataName("AutoDispatch.ExceptionHandlerResult`1");
+
+        if (cancellationTokenType is null || taskType is null || resultType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 3 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, exceptionType) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[2].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (method.ReturnType is not INamedTypeSymbol returnType ||
+                !SymbolEqualityComparer.Default.Equals(returnType.OriginalDefinition, taskType) ||
+                returnType.TypeArguments.Length != 1 ||
+                returnType.TypeArguments[0] is not INamedTypeSymbol innerResult ||
+                !SymbolEqualityComparer.Default.Equals(innerResult.OriginalDefinition, resultType) ||
+                innerResult.TypeArguments.Length != 1 ||
+                !SymbolEqualityComparer.Default.Equals(innerResult.TypeArguments[0], typeSymbol.TypeParameters[1]))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static ExceptionActionCandidate? TransformExceptionAction(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var actionDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 1)
+        {
+            return new ExceptionActionCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD018,
+                    location,
+                    actionDisplayName))
+            };
+        }
+
+        var exceptionActionType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.IExceptionAction`2");
+        var typeParameters = typeSymbol.TypeParameters;
+        var exceptionInterface = exceptionActionType is null
+            ? null
+            : typeSymbol.AllInterfaces.FirstOrDefault(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, exceptionActionType) &&
+                interfaceSymbol.TypeArguments.Length == 2 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameters[0]) &&
+                interfaceSymbol.TypeArguments[1] is not ITypeParameterSymbol);
+
+        if (exceptionInterface is null)
+        {
+            return new ExceptionActionCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD019,
+                    location,
+                    actionDisplayName))
+            };
+        }
+
+        var exceptionType = exceptionInterface.TypeArguments[1];
+
+        if (!HasValidExceptionActionExecuteAsync(typeSymbol, exceptionType, context.SemanticModel.Compilation))
+        {
+            return new ExceptionActionCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD020,
+                    location,
+                    actionDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        var depth = 0;
+        for (var t = exceptionType.BaseType; t is not null; t = t.BaseType)
+        {
+            depth++;
+        }
+
+        return new ExceptionActionCandidate
+        {
+            ExceptionAction = new ExceptionActionInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                ExceptionTypeFqn = ToFullyQualified(exceptionType),
+                ExceptionDepth = depth,
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location
+            }
+        };
+    }
+
+    private static bool HasValidExceptionActionExecuteAsync(INamedTypeSymbol typeSymbol, ITypeSymbol exceptionType, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+
+        if (cancellationTokenType is null || taskType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("ExecuteAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 3 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, exceptionType) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[2].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (!SymbolEqualityComparer.Default.Equals(method.ReturnType, taskType))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static PreProcessorCandidate? TransformPreProcessor(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var processorDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 1)
+        {
+            return new PreProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD021,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        var preProcessorType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.IPreProcessor`1");
+        var typeParameters = typeSymbol.TypeParameters;
+        var implementsPreProcessor =
+            preProcessorType is not null &&
+            typeSymbol.AllInterfaces.Any(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, preProcessorType) &&
+                interfaceSymbol.TypeArguments.Length == 1 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameters[0]));
+
+        if (!implementsPreProcessor)
+        {
+            return new PreProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD022,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        if (!HasValidPreProcessorProcessAsync(typeSymbol, context.SemanticModel.Compilation))
+        {
+            return new PreProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD023,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        return new PreProcessorCandidate
+        {
+            PreProcessor = new PreProcessorInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location,
+                CommandConstraintTypeFqns = GetNamedConstraintTypeFqns(typeParameters[0])
+            }
+        };
+    }
+
+    private static bool HasValidPreProcessorProcessAsync(INamedTypeSymbol typeSymbol, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+
+        if (cancellationTokenType is null || taskType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("ProcessAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 2 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (!SymbolEqualityComparer.Default.Equals(method.ReturnType, taskType))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static PostProcessorCandidate? TransformPostProcessor(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
+        {
+            return null;
+        }
+
+        var processorDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+        var location = typeSymbol.Locations.FirstOrDefault() ?? Location.None;
+
+        if (typeSymbol.TypeKind != TypeKind.Class ||
+            typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+            typeSymbol.IsAbstract ||
+            typeSymbol.TypeParameters.Length != 2)
+        {
+            return new PostProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD024,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        var postProcessorType = context.SemanticModel.Compilation.GetTypeByMetadataName("AutoDispatch.IPostProcessor`2");
+        var typeParameters = typeSymbol.TypeParameters;
+        var implementsPostProcessor =
+            postProcessorType is not null &&
+            typeSymbol.AllInterfaces.Any(interfaceSymbol =>
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.OriginalDefinition, postProcessorType) &&
+                interfaceSymbol.TypeArguments.Length == 2 &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[0], typeParameters[0]) &&
+                SymbolEqualityComparer.Default.Equals(interfaceSymbol.TypeArguments[1], typeParameters[1]));
+
+        if (!implementsPostProcessor)
+        {
+            return new PostProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD025,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        if (!HasValidPostProcessorProcessAsync(typeSymbol, context.SemanticModel.Compilation))
+        {
+            return new PostProcessorCandidate
+            {
+                Diagnostics = ImmutableArray.Create(Diagnostic.Create(
+                    AD026,
+                    location,
+                    processorDisplayName))
+            };
+        }
+
+        var order = 0;
+        foreach (var attr in context.Attributes)
+        {
+            foreach (var arg in attr.NamedArguments)
+            {
+                if (arg.Key == "Order" && arg.Value.Value is int v)
+                {
+                    order = v;
+                }
+            }
+        }
+
+        return new PostProcessorCandidate
+        {
+            PostProcessor = new PostProcessorInfo
+            {
+                UnboundTypeFqn = ToFullyQualified(typeSymbol.ConstructUnboundGenericType()),
+                Order = order,
+                SortFilePath = typeSymbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? string.Empty,
+                SortSpanStart = typeSymbol.Locations.FirstOrDefault()?.SourceSpan.Start ?? 0,
+                Location = location,
+                CommandConstraintTypeFqns = GetNamedConstraintTypeFqns(typeParameters[0])
+            }
+        };
+    }
+
+    private static bool HasValidPostProcessorProcessAsync(INamedTypeSymbol typeSymbol, Compilation compilation)
+    {
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+
+        if (cancellationTokenType is null || taskType is null)
+        {
+            return false;
+        }
+
+        foreach (var method in typeSymbol.GetMembers("ProcessAsync").OfType<IMethodSymbol>())
+        {
+            if (method.MethodKind != MethodKind.Ordinary ||
+                method.IsStatic ||
+                method.DeclaredAccessibility != Accessibility.Public ||
+                method.Parameters.Length != 3 ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, typeSymbol.TypeParameters[0]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[1].Type, typeSymbol.TypeParameters[1]) ||
+                !SymbolEqualityComparer.Default.Equals(method.Parameters[2].Type, cancellationTokenType))
+            {
+                continue;
+            }
+
+            if (!SymbolEqualityComparer.Default.Equals(method.ReturnType, taskType))
             {
                 continue;
             }
@@ -839,6 +4139,14 @@ namespace AutoDispatch
         public int SortSpanStart { get; set; }
 
         public Location Location { get; set; } = Location.None;
+
+        /// <summary>
+        /// Fully-qualified names of any named-type (interface/base class) constraints declared on
+        /// the behavior's <c>TCommand</c> type parameter — e.g. <c>where TCommand : IAudited</c>.
+        /// When non-empty, this behavior is only applied to commands that satisfy every listed
+        /// constraint, instead of every command in the compilation.
+        /// </summary>
+        public ImmutableArray<string> CommandConstraintTypeFqns { get; set; } = ImmutableArray<string>.Empty;
     }
 
     private sealed class BehaviorCandidate
@@ -846,5 +4154,261 @@ namespace AutoDispatch
         public BehaviorInfo? Behavior { get; set; }
 
         public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    /// <summary>
+    /// A registered <c>[NotificationBehavior]</c> — unlike <see cref="BehaviorInfo"/>, this wraps
+    /// the *entire* <c>PublishAsync</c> fan-out for a notification type (every subscribed
+    /// handler), not a single command's handler call.
+    /// </summary>
+    private sealed class NotificationBehaviorInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+    }
+
+    private sealed class NotificationBehaviorCandidate
+    {
+        public NotificationBehaviorInfo? NotificationBehavior { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class StreamBehaviorInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+
+        /// <summary>Fully-qualified names of any named-type constraints on the behavior's <c>TQuery</c> type parameter.</summary>
+        public ImmutableArray<string> QueryConstraintTypeFqns { get; set; } = ImmutableArray<string>.Empty;
+    }
+
+    private sealed class StreamBehaviorCandidate
+    {
+        public StreamBehaviorInfo? Behavior { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class ExceptionHandlerInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public string ExceptionTypeFqn { get; set; } = string.Empty;
+
+        /// <summary>Number of base types between the exception type and <c>object</c>; used to catch more-derived exception types first.</summary>
+        public int ExceptionDepth { get; set; }
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+    }
+
+    private sealed class ExceptionHandlerCandidate
+    {
+        public ExceptionHandlerInfo? ExceptionHandler { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class ExceptionActionInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public string ExceptionTypeFqn { get; set; } = string.Empty;
+
+        /// <summary>Number of base types between the exception type and <c>object</c>; used to run more-derived exception types first.</summary>
+        public int ExceptionDepth { get; set; }
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+    }
+
+    private sealed class ExceptionActionCandidate
+    {
+        public ExceptionActionInfo? ExceptionAction { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class PreProcessorInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+
+        /// <summary>Fully-qualified names of any named-type constraints on the processor's <c>TCommand</c> type parameter.</summary>
+        public ImmutableArray<string> CommandConstraintTypeFqns { get; set; } = ImmutableArray<string>.Empty;
+    }
+
+    private sealed class PreProcessorCandidate
+    {
+        public PreProcessorInfo? PreProcessor { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class PostProcessorInfo
+    {
+        public string UnboundTypeFqn { get; set; } = string.Empty;
+
+        public int Order { get; set; }
+
+        public string SortFilePath { get; set; } = string.Empty;
+
+        public int SortSpanStart { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+
+        /// <summary>Fully-qualified names of any named-type constraints on the processor's <c>TCommand</c> type parameter.</summary>
+        public ImmutableArray<string> CommandConstraintTypeFqns { get; set; } = ImmutableArray<string>.Empty;
+    }
+
+    private sealed class PostProcessorCandidate
+    {
+        public PostProcessorInfo? PostProcessor { get; set; }
+
+        public ImmutableArray<Diagnostic> Diagnostics { get; set; } = ImmutableArray<Diagnostic>.Empty;
+    }
+
+    private sealed class NotificationHandlerInfo
+    {
+        public string HandlerTypeFqn { get; set; } = string.Empty;
+
+        public string HandlerDisplayName { get; set; } = string.Empty;
+
+        public Location Location { get; set; } = Location.None;
+
+        public string LifetimeMethod { get; set; } = "AddScoped";
+
+        public List<NotificationMethodInfo> Methods { get; } = new();
+    }
+
+    private sealed class NotificationMethodInfo
+    {
+        public string NotificationTypeFqn { get; set; } = string.Empty;
+
+        public string NotificationDisplayName { get; set; } = string.Empty;
+
+        public string HandlerTypeFqn { get; set; } = string.Empty;
+
+        public string HandlerDisplayName { get; set; } = string.Empty;
+
+        public bool HasCancellationTokenParameter { get; set; }
+
+        public bool ParallelPublish { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+
+        public string? DocCommentXml { get; set; }
+    }
+
+    /// <summary>All the handlers subscribed to a single notification type, in the deterministic
+    /// order AutoDispatch will invoke them from the generated `PublishAsync` method.</summary>
+    private sealed class NotificationGroup
+    {
+        public NotificationGroup(string notificationTypeFqn, IReadOnlyList<NotificationMethodInfo> methods, bool parallelPublish)
+        {
+            NotificationTypeFqn = notificationTypeFqn;
+            Methods = methods;
+            ParallelPublish = parallelPublish;
+        }
+
+        public string NotificationTypeFqn { get; }
+
+        public IReadOnlyList<NotificationMethodInfo> Methods { get; }
+
+        /// <summary>True when the notification type is marked <c>[ParallelPublish]</c> — handlers
+        /// run concurrently via <c>Task.WhenAll</c> instead of sequentially.</summary>
+        public bool ParallelPublish { get; }
+    }
+
+    private sealed class StreamHandlerInfo
+    {
+        public string HandlerTypeFqn { get; set; } = string.Empty;
+
+        public string HandlerDisplayName { get; set; } = string.Empty;
+
+        public Location Location { get; set; } = Location.None;
+
+        public string LifetimeMethod { get; set; } = "AddScoped";
+
+        public List<StreamMethodInfo> Methods { get; } = new();
+    }
+
+    private sealed class StreamMethodInfo
+    {
+        public string QueryTypeFqn { get; set; } = string.Empty;
+
+        public string QueryDisplayName { get; set; } = string.Empty;
+
+        public string HandlerTypeFqn { get; set; } = string.Empty;
+
+        public string HandlerDisplayName { get; set; } = string.Empty;
+
+        public string ResultTypeFqn { get; set; } = string.Empty;
+
+        public bool HasCancellationTokenParameter { get; set; }
+
+        public Location Location { get; set; } = Location.None;
+
+        public string? DocCommentXml { get; set; }
+    }
+
+    /// <summary>
+    /// A concrete class discovered anywhere in the compilation that implements
+    /// <c>FluentValidation.IValidator&lt;T&gt;</c> — no AutoDispatch attribute required. Used to
+    /// auto-register the validator in DI as <c>IValidator&lt;RequestTypeFqn&gt;</c> so it is picked
+    /// up automatically by the generated <c>AutoDispatchValidationPreProcessor&lt;TCommand&gt;</c>.
+    /// </summary>
+    private sealed class ValidatorInfo
+    {
+        public string ValidatorTypeFqn { get; set; } = string.Empty;
+
+        public string RequestTypeFqn { get; set; } = string.Empty;
+
+        public Location Location { get; set; } = Location.None;
+    }
+
+    private sealed class EndpointInfo
+    {
+        public string RequestTypeFqn { get; set; } = string.Empty;
+
+        public string RequestDisplayName { get; set; } = string.Empty;
+
+        public string HttpMethod { get; set; } = string.Empty;
+
+        public string Route { get; set; } = string.Empty;
+
+        public Location Location { get; set; } = Location.None;
     }
 }
