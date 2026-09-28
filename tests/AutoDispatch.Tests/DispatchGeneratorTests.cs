@@ -58,14 +58,50 @@ namespace Microsoft.Extensions.DependencyInjection
 
     internal static GenerationResult RunGeneratorForDebug(string userSource) => RunGeneratorResult(userSource);
 
-    private static GenerationResult RunGeneratorResult(string userSource)
-    {
-        var refs = ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
+    internal static ImmutableArray<MetadataReference> GetPlatformReferences() =>
+        ((string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? string.Empty)
             .Split(Path.PathSeparator)
             .Where(static path => !string.IsNullOrWhiteSpace(path))
-            .Select(static path => MetadataReference.CreateFromFile(path))
-            .Cast<MetadataReference>()
-            .ToList();
+            .Select(static path => (MetadataReference)MetadataReference.CreateFromFile(path))
+            .ToImmutableArray();
+
+    /// <summary>
+    /// Compiles <paramref name="source"/> with the AutoDispatch generator applied (so it emits its
+    /// own local copy of the AutoDispatch attributes plus its own dispatcher), emits the result to
+    /// an in-memory assembly image, and returns a <see cref="MetadataReference"/> to it — simulating
+    /// a separate "Contracts"/"Handlers" project referenced by a consuming project, for cross-assembly
+    /// handler discovery tests.
+    /// </summary>
+    internal static MetadataReference BuildReferencedAssembly(string source, string assemblyName)
+    {
+        var compilation = CSharpCompilation.Create(
+            assemblyName: assemblyName,
+            new[]
+            {
+                CSharpSyntaxTree.ParseText(DependencyInjectionStub),
+                CSharpSyntaxTree.ParseText(source)
+            },
+            GetPlatformReferences(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new AutoDispatchGenerator());
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out _);
+
+        using var stream = new MemoryStream();
+        var emitResult = outputCompilation.Emit(stream);
+        Assert.True(emitResult.Success, string.Join(Environment.NewLine, emitResult.Diagnostics.Select(d => d.ToString())));
+
+        stream.Position = 0;
+        return MetadataReference.CreateFromStream(stream);
+    }
+
+    internal static GenerationResult RunGeneratorResult(string userSource, IEnumerable<MetadataReference>? extraReferences = null)
+    {
+        var refs = GetPlatformReferences().ToList();
+        if (extraReferences is not null)
+        {
+            refs.AddRange(extraReferences);
+        }
 
         var compilation = CSharpCompilation.Create(
             assemblyName: $"TestAssembly_{Guid.NewGuid():N}",

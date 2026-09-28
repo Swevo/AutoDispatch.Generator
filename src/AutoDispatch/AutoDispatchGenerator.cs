@@ -707,10 +707,16 @@ namespace AutoDispatch
         context.RegisterPostInitializationOutput(static ctx =>
             ctx.AddSource("AutoDispatch.Attributes.g.cs", AttributeSource));
 
+        // Cross-assembly handler discovery — see DiscoverExternalHandlers for why this closes
+        // the "Contracts + Handlers in separate projects" gap versus MediatR's assembly scanning.
+        var externalHandlerDiscovery = context.CompilationProvider
+            .Select(static (compilation, ct) => DiscoverExternalHandlers(compilation, ct));
+
         var handlers = MakeHandlerProvider(context, "AutoDispatch.HandlerAttribute")
             .Collect()
             .Combine(MakeHandlerProvider(context, "AutoDispatch.CommandHandlerAttribute").Collect())
-            .Combine(MakeHandlerProvider(context, "AutoDispatch.QueryHandlerAttribute").Collect());
+            .Combine(MakeHandlerProvider(context, "AutoDispatch.QueryHandlerAttribute").Collect())
+            .Combine(externalHandlerDiscovery.Select(static (d, _) => d.Handlers));
 
         var behaviors = context.SyntaxProvider
             .ForAttributeWithMetadataName(
@@ -737,7 +743,9 @@ namespace AutoDispatch
                 transform: static (ctx, ct) => TransformNotificationHandler(ctx, ct))
             .Where(static info => info is not null)
             .Select(static (info, _) => info!)
-            .Collect();
+            .Collect()
+            .Combine(externalHandlerDiscovery.Select(static (d, _) => d.NotificationHandlers))
+            .Select(static (t, _) => t.Item1.AddRange(t.Item2));
 
         var notificationBehaviors = context.SyntaxProvider
             .ForAttributeWithMetadataName(
@@ -757,7 +765,9 @@ namespace AutoDispatch
                 transform: static (ctx, ct) => TransformStreamHandler(ctx, ct))
             .Where(static info => info is not null)
             .Select(static (info, _) => info!)
-            .Collect();
+            .Collect()
+            .Combine(externalHandlerDiscovery.Select(static (d, _) => d.StreamHandlers))
+            .Select(static (t, _) => t.Item1.AddRange(t.Item2));
 
         var exceptionHandlers = context.SyntaxProvider
             .ForAttributeWithMetadataName(
@@ -836,11 +846,11 @@ namespace AutoDispatch
         context.RegisterSourceOutput(allInputs, static (ctx, tuple) =>
         {
             var (((((((((handlersTuple, behaviorList), notificationsTuple), streamList), streamBehaviorList), exceptionMiddlewareTuple), processorsTuple), validatorList), endpointList), compilation) = tuple;
-            var ((h1, h2), h3) = handlersTuple;
+            var (((h1, h2), h3), h4) = handlersTuple;
             var (notificationList, notificationBehaviorList) = notificationsTuple;
             var (exceptionHandlerList, exceptionActionList) = exceptionMiddlewareTuple;
             var (preProcessorList, postProcessorList) = processorsTuple;
-            Generate(ctx, h1.AddRange(h2).AddRange(h3), behaviorList, notificationList, notificationBehaviorList, streamList, streamBehaviorList, exceptionHandlerList, exceptionActionList, preProcessorList, postProcessorList, validatorList, endpointList, compilation);
+            Generate(ctx, h1.AddRange(h2).AddRange(h3).AddRange(h4), behaviorList, notificationList, notificationBehaviorList, streamList, streamBehaviorList, exceptionHandlerList, exceptionActionList, preProcessorList, postProcessorList, validatorList, endpointList, compilation);
         });
     }
 
@@ -937,6 +947,130 @@ namespace AutoDispatch
             .Where(static info => info is not null)
             .Select(static (info, _) => info!);
 
+    /// <summary>
+    /// Holds the three handler kinds discovered by scanning referenced-assembly metadata (as
+    /// opposed to the current compilation's syntax trees) — see
+    /// <see cref="DiscoverExternalHandlers"/>.
+    /// </summary>
+    private sealed class ExternalHandlerDiscovery
+    {
+        public ImmutableArray<HandlerInfo> Handlers { get; set; } = ImmutableArray<HandlerInfo>.Empty;
+        public ImmutableArray<NotificationHandlerInfo> NotificationHandlers { get; set; } = ImmutableArray<NotificationHandlerInfo>.Empty;
+        public ImmutableArray<StreamHandlerInfo> StreamHandlers { get; set; } = ImmutableArray<StreamHandlerInfo>.Empty;
+    }
+
+    /// <summary>
+    /// Scans every referenced assembly's *metadata* (not syntax — these assemblies are already
+    /// compiled) for public [Handler]/[CommandHandler]/[QueryHandler]/[NotificationHandler]/
+    /// [StreamHandler] types, so a "Contracts + Handlers" project split (a very common Clean
+    /// Architecture shape) works the same way MediatR's cross-assembly
+    /// <c>RegisterServicesFromAssemblies</c> reflection scan does — without AutoDispatch giving up
+    /// its zero-reflection, compile-time-generated dispatch. Each project that uses
+    /// AutoDispatch.Generator emits its own copy of these attribute types via
+    /// <see cref="Initialize"/>'s <c>RegisterPostInitializationOutput</c>, so matching is done by
+    /// attribute *name* (<c>"AutoDispatch.HandlerAttribute"</c> etc.) rather than symbol identity —
+    /// the same technique already used for <c>[ParallelPublish]</c> detection elsewhere in this file.
+    /// Cheap for assemblies that never used AutoDispatch.Generator: a handful of
+    /// <see cref="IAssemblySymbol.GetTypeByMetadataName"/> lookups short-circuit before any
+    /// namespace walk is attempted.
+    /// </summary>
+    private static ExternalHandlerDiscovery DiscoverExternalHandlers(Compilation compilation, CancellationToken cancellationToken)
+    {
+        var handlers = ImmutableArray.CreateBuilder<HandlerInfo>();
+        var notificationHandlers = ImmutableArray.CreateBuilder<NotificationHandlerInfo>();
+        var streamHandlers = ImmutableArray.CreateBuilder<StreamHandlerInfo>();
+
+        foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var declaresAutoDispatchAttribute =
+                assembly.GetTypeByMetadataName("AutoDispatch.HandlerAttribute") is not null ||
+                assembly.GetTypeByMetadataName("AutoDispatch.CommandHandlerAttribute") is not null ||
+                assembly.GetTypeByMetadataName("AutoDispatch.QueryHandlerAttribute") is not null ||
+                assembly.GetTypeByMetadataName("AutoDispatch.NotificationHandlerAttribute") is not null ||
+                assembly.GetTypeByMetadataName("AutoDispatch.StreamHandlerAttribute") is not null;
+            if (!declaresAutoDispatchAttribute)
+            {
+                continue;
+            }
+
+            foreach (var typeSymbol in EnumerateNamedTypes(assembly.GlobalNamespace, cancellationToken))
+            {
+                if (typeSymbol.DeclaredAccessibility != Accessibility.Public ||
+                    typeSymbol.TypeKind != TypeKind.Class ||
+                    typeSymbol.IsStatic)
+                {
+                    continue;
+                }
+
+                var attributes = typeSymbol.GetAttributes();
+                if (attributes.IsDefaultOrEmpty)
+                {
+                    continue;
+                }
+
+                foreach (var attr in attributes)
+                {
+                    switch (attr.AttributeClass?.ToDisplayString())
+                    {
+                        case "AutoDispatch.HandlerAttribute":
+                        case "AutoDispatch.CommandHandlerAttribute":
+                        case "AutoDispatch.QueryHandlerAttribute":
+                            handlers.Add(BuildHandlerInfo(typeSymbol, attributes, compilation, cancellationToken));
+                            break;
+                        case "AutoDispatch.NotificationHandlerAttribute":
+                            notificationHandlers.Add(BuildNotificationHandlerInfo(typeSymbol, attributes, compilation, cancellationToken));
+                            break;
+                        case "AutoDispatch.StreamHandlerAttribute":
+                            streamHandlers.Add(BuildStreamHandlerInfo(typeSymbol, attributes, compilation, cancellationToken));
+                            break;
+                    }
+                }
+            }
+        }
+
+        return new ExternalHandlerDiscovery
+        {
+            Handlers = handlers.ToImmutable(),
+            NotificationHandlers = notificationHandlers.ToImmutable(),
+            StreamHandlers = streamHandlers.ToImmutable(),
+        };
+    }
+
+    /// <summary>Recursively walks a namespace's member types (and their nested types).</summary>
+    private static IEnumerable<INamedTypeSymbol> EnumerateNamedTypes(INamespaceSymbol ns, CancellationToken cancellationToken)
+    {
+        foreach (var member in ns.GetMembers())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            switch (member)
+            {
+                case INamespaceSymbol nestedNamespace:
+                    foreach (var type in EnumerateNamedTypes(nestedNamespace, cancellationToken))
+                        yield return type;
+                    break;
+                case INamedTypeSymbol type:
+                    yield return type;
+                    foreach (var nestedType in EnumerateNestedTypes(type, cancellationToken))
+                        yield return nestedType;
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Recursively walks a type's nested types.</summary>
+    private static IEnumerable<INamedTypeSymbol> EnumerateNestedTypes(INamedTypeSymbol type, CancellationToken cancellationToken)
+    {
+        foreach (var nested in type.GetTypeMembers())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return nested;
+            foreach (var deeperNested in EnumerateNestedTypes(nested, cancellationToken))
+                yield return deeperNested;
+        }
+    }
+
     private static HandlerInfo? TransformHandler(GeneratorAttributeSyntaxContext context, CancellationToken cancellationToken)
     {
         if (context.TargetSymbol is not INamedTypeSymbol typeSymbol)
@@ -944,15 +1078,30 @@ namespace AutoDispatch
             return null;
         }
 
+        return BuildHandlerInfo(typeSymbol, context.Attributes, context.SemanticModel.Compilation, cancellationToken);
+    }
+
+    /// <summary>
+    /// Core [Handler]/[CommandHandler]/[QueryHandler] discovery logic, shared between the
+    /// syntax-based pipeline (<see cref="TransformHandler"/>, current compilation only) and
+    /// <see cref="DiscoverExternalHandlers"/> (referenced-assembly metadata scan), so a handler
+    /// is recognized identically regardless of which project it's declared in.
+    /// </summary>
+    private static HandlerInfo BuildHandlerInfo(
+        INamedTypeSymbol typeSymbol,
+        ImmutableArray<AttributeData> attributes,
+        Compilation compilation,
+        CancellationToken cancellationToken)
+    {
         var info = new HandlerInfo
         {
             HandlerTypeFqn = ToFullyQualified(typeSymbol),
             HandlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
             Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None,
-            LifetimeMethod = ReadLifetimeMethod(context.Attributes)
+            LifetimeMethod = ReadLifetimeMethod(attributes)
         };
 
-        var cancellationTokenType = context.SemanticModel.Compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
 
         foreach (var member in typeSymbol.GetMembers().OfType<IMethodSymbol>())
         {
@@ -987,15 +1136,25 @@ namespace AutoDispatch
             return null;
         }
 
+        return BuildNotificationHandlerInfo(typeSymbol, context.Attributes, context.SemanticModel.Compilation, cancellationToken);
+    }
+
+    /// <summary>Core [NotificationHandler] discovery logic — see <see cref="BuildHandlerInfo"/>.</summary>
+    private static NotificationHandlerInfo BuildNotificationHandlerInfo(
+        INamedTypeSymbol typeSymbol,
+        ImmutableArray<AttributeData> attributes,
+        Compilation compilation,
+        CancellationToken cancellationToken)
+    {
         var info = new NotificationHandlerInfo
         {
             HandlerTypeFqn = ToFullyQualified(typeSymbol),
             HandlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
             Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None,
-            LifetimeMethod = ReadLifetimeMethod(context.Attributes)
+            LifetimeMethod = ReadLifetimeMethod(attributes)
         };
 
-        var cancellationTokenType = context.SemanticModel.Compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
 
         foreach (var member in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
         {
@@ -1058,15 +1217,25 @@ namespace AutoDispatch
             return null;
         }
 
+        return BuildStreamHandlerInfo(typeSymbol, context.Attributes, context.SemanticModel.Compilation, cancellationToken);
+    }
+
+    /// <summary>Core [StreamHandler] discovery logic — see <see cref="BuildHandlerInfo"/>.</summary>
+    private static StreamHandlerInfo BuildStreamHandlerInfo(
+        INamedTypeSymbol typeSymbol,
+        ImmutableArray<AttributeData> attributes,
+        Compilation compilation,
+        CancellationToken cancellationToken)
+    {
         var info = new StreamHandlerInfo
         {
             HandlerTypeFqn = ToFullyQualified(typeSymbol),
             HandlerDisplayName = typeSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
             Location = typeSymbol.Locations.FirstOrDefault() ?? Location.None,
-            LifetimeMethod = ReadLifetimeMethod(context.Attributes)
+            LifetimeMethod = ReadLifetimeMethod(attributes)
         };
 
-        var cancellationTokenType = context.SemanticModel.Compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var cancellationTokenType = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
 
         foreach (var member in typeSymbol.GetMembers("HandleAsync").OfType<IMethodSymbol>())
         {

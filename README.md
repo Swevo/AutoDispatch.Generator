@@ -141,6 +141,35 @@ Rules:
 - `Dispatcher` is generated as `internal sealed`
 - `AddAutoDispatch()` registers handlers with `AddScoped`
 
+## Cross-project handler discovery
+
+Just like MediatR's `RegisterServicesFromAssemblies(...)`, AutoDispatch finds `[Handler]` /
+`[CommandHandler]` / `[QueryHandler]`, `[NotificationHandler]`, and `[StreamHandler]` classes even
+when they live in a **different project** than the one calling `AddAutoDispatch()` — the common
+Clean Architecture split of a `MyApp.Contracts`/`MyApp.Handlers` project referenced by `MyApp.Api`:
+
+```
+MyApp.Contracts/        <-- references AutoDispatch.Generator, declares handlers
+  CreateOrderCommand.cs
+  CreateOrderHandler.cs   // [Handler]
+
+MyApp.Api/               <-- references MyApp.Contracts, calls AddAutoDispatch()
+  Program.cs
+```
+
+`MyApp.Api` doesn't need to declare or even see the handler class — the generated `Dispatcher` and
+`AddAutoDispatch()` registration in `MyApp.Api` will include every handler discovered in
+`MyApp.Contracts` (and any other referenced project that itself uses AutoDispatch.Generator, at any
+depth). This works entirely at compile time via Roslyn's referenced-assembly metadata — no
+reflection scanning, no runtime assembly loading, and no attribute/type-identity issues even though
+each project emits its own local copy of the AutoDispatch attribute types.
+
+Only leaf handler kinds (`[Handler]`/`[CommandHandler]`/`[QueryHandler]`, `[NotificationHandler]`,
+`[StreamHandler]`) are discovered across project boundaries. Pipeline decorators
+(`[Behavior]`, `[StreamBehavior]`, `[ExceptionHandler]`, `[ExceptionAction]`, `[PreProcessor]`,
+`[PostProcessor]`, `[NotificationBehavior]`) must still live in the same project that calls
+`AddAutoDispatch()`, since cross-cutting pipeline wiring is typically colocated with DI composition.
+
 ## Semantic aliases
 
 `[CommandHandler]` and `[QueryHandler]` are aliases for `[Handler]` — use whichever reads best in your codebase.

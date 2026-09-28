@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Cross-project handler discovery** — `[Handler]`/`[CommandHandler]`/`[QueryHandler]`, `[NotificationHandler]`, and `[StreamHandler]` classes declared in a *referenced project/assembly* are now discovered automatically, matching MediatR's `RegisterServicesFromAssemblies(...)`. This closes the biggest remaining adoption gap versus MediatR: a `Contracts`/`Handlers` project can be referenced by a separate `Api`/composition-root project that calls `AddAutoDispatch()`, with zero extra configuration — no reflection, no runtime assembly scanning, purely compile-time via Roslyn referenced-assembly metadata
+- Implemented by scanning `compilation.SourceModule.ReferencedAssemblySymbols` for types carrying an AutoDispatch attribute (matched by name, so it works even though each project emits its own local copy of the attribute types), cheaply gated behind an existence check so assemblies that never reference AutoDispatch.Generator are skipped with a single lookup
+- Scoped to leaf handler attributes only; pipeline decorators (`[Behavior]`, `[StreamBehavior]`, `[ExceptionHandler]`, `[ExceptionAction]`, `[PreProcessor]`, `[PostProcessor]`, `[NotificationBehavior]`) still require the same project as `AddAutoDispatch()`
+- README: new "Cross-project handler discovery" section
+- 4 new tests covering cross-assembly discovery of `[Handler]`, `[NotificationHandler]`, and `[StreamHandler]`, plus DI registration; 164/164 passing solution-wide
+
 ## [1.21.0] - 2026-09-17
 
 ### Added
