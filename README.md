@@ -9,6 +9,12 @@
 
 AutoDispatch gives you the **MediatR-style handler pattern** without `IRequest<T>`, `IRequestHandler<,>`, reflection, or runtime dispatch overhead. Mark a handler with `[Handler]`, write `Handle` or `HandleAsync`, and the generator emits a strongly-typed dispatcher at build time.
 
+## Related Swevo packages
+
+- [`AutoMap.Generator`](https://www.nuget.org/packages/AutoMap.Generator) — compile-time object mapping
+- [`AutoHttpClient.Generator`](https://www.nuget.org/packages/AutoHttpClient.Generator) — compile-time typed HTTP clients
+- [`Swevo.AutoAssert`](https://www.nuget.org/packages/Swevo.AutoAssert) — fluent assertions without commercial licensing
+
 ## Why AutoDispatch?
 
 - **Same mental model as MediatR** — command/query + handler + dispatcher
