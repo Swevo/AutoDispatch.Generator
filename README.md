@@ -1307,6 +1307,10 @@ Use AutoDispatch when you want:
 
 ---
 
+## Need help migrating?
+
+If your team is moving off AutoMapper, MediatR or FluentAssertions after their licence changes, I offer fixed-price migrations and licence reviews: [solidqualitysolutions.com/library-licence-migrations](https://www.solidqualitysolutions.com/library-licence-migrations/).
+
 ## License
 
 MIT
